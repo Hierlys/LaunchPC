@@ -1,11 +1,9 @@
-"""Launcher de jogos que abre quando um controle é conectado (Windows).
-
-Instalar:  py -m pip install pygame-ce pillow psutil
-Executar:  dê dois cliques neste arquivo
-"""
+import array
 import collections
 import ctypes
+from ctypes import wintypes
 import gc
+import hashlib
 import json
 import math
 import os
@@ -18,11 +16,8 @@ import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 
-# Permite ler o controle mesmo sem a janela estar em foco
 os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
-# usa só os drivers do Windows: não conversa direto com o controle (modo Switch/PlayStation)
-os.environ["SDL_JOYSTICK_HIDAPI"] = "0"
 os.environ["SDL_RENDER_SCALE_QUALITY"] = "1"  # suaviza imagens redimensionadas
 
 try:
@@ -30,7 +25,7 @@ try:
     from pygame._sdl2 import controller
     from pygame._sdl2.video import Renderer, Texture
     import psutil
-    from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageTk
 except ImportError:
     messagebox.showerror("Launcher", "Instale as dependências:\npy -m pip install pygame-ce pillow psutil")
     sys.exit(1)
@@ -38,6 +33,8 @@ except ImportError:
 # Pré-configuração das APIs do Windows para evitar overhead repetido em loops
 _USER32 = ctypes.windll.user32
 _KERNEL32 = ctypes.windll.kernel32
+_SHELL32 = ctypes.windll.shell32
+_GDI32 = ctypes.windll.gdi32
 _WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
 _USER32.GetForegroundWindow.restype = ctypes.c_void_p
@@ -53,18 +50,26 @@ _USER32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_b
 _USER32.EnumWindows.argtypes = [_WNDENUMPROC, ctypes.c_void_p]
 _USER32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 _USER32.FindWindowW.restype = ctypes.c_void_p
+_KERNEL32.GetCurrentProcess.restype = ctypes.c_void_p
+_KERNEL32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
 
-# no .exe os dados ficam ao lado dele; como script, ao lado do arquivo
 PASTA = os.path.dirname(os.path.abspath(
     sys.executable if getattr(sys, "frozen", False) else __file__))
 ARQUIVO = os.path.join(PASTA, "jogos.json")
 CONFIG = os.path.join(PASTA, "config.json")
 PASTA_CAPAS = os.path.join(PASTA, "capas")
+PASTA_CACHE = os.path.join(PASTA_CAPAS, ".cache")
 LOG = os.path.join(PASTA, "launcher.log")
-# fundo, cartão, destaque, texto, texto suave
-TEMAS = {"claro": ("#f2f4f8", "#dde2ec", "#2f6bff", "#1b1e27", "#6b7183"),
-         "escuro": ("#0f1117", "#222633", "#4d82ff", "#f4f5f8", "#9aa0b4")}
-# programas e serviços do sistema que o comando de fechar nunca encerra
+
+TEMAS = {"claro": ("#eef2f9", "#d5dfef", "#2563eb", "#111827", "#475569"),
+         "escuro": ("#0b0e14", "#1b202c", "#4d82ff", "#f4f6fb", "#949db2")}
+
+ESTILOS_CONSOLE = {
+    "ps5": "Ondas Azul (PS3 / PS5)",
+    "xbox": "Ondas Verde (Xbox)",
+    "neutro": "Ondas Minimalista",
+}
+
 PROTEGIDOS = {"launchercontrole.exe", "explorer.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
               "python.exe", "pythonw.exe", "py.exe", "pyw.exe", "dwm.exe", "taskmgr.exe",
               "chrome.exe", "msedge.exe", "firefox.exe", "discord.exe", "opera.exe", "brave.exe",
@@ -90,7 +95,6 @@ def carregar():
 
 
 def salvar(jogos):
-    # grava em outro arquivo e troca no final: uma queda de energia não apaga a lista
     with open(ARQUIVO + ".tmp", "w", encoding="utf-8") as f:
         json.dump(jogos, f, ensure_ascii=False, indent=2)
     os.replace(ARQUIVO + ".tmp", ARQUIVO)
@@ -101,15 +105,25 @@ ORDENS = {"recentes": "Recentes", "nome": "Nome (A-Z)", "jogados": "Mais jogados
 
 
 def carregar_config():
-    config = {"tema": "claro", "legendas": True, "fps": 60, "escala": 100, "categorias": [], "ordem": "recentes",
-              "seletor": "menu"}
+    config = {
+        "tema": "escuro",
+        "legendas": True,
+        "fps": 60,
+        "escala": 100,
+        "categorias": [],
+        "ordem": "recentes",
+        "seletor": "menu",
+        "estilo_console": "ps5",       # "ps5", "xbox" ou "neutro"
+        "fundo_padrao": "",            # caminho relativo em capas/ ou "" para ondas padrão
+        "sons": True,
+    }
     try:
         with open(CONFIG, encoding="utf-8") as f:
             config.update(json.load(f))
     except (OSError, ValueError, TypeError):
         pass
     if config["tema"] not in TEMAS:
-        config["tema"] = "claro"
+        config["tema"] = "escuro"
     if config.get("fps") not in (60, 0):
         config["fps"] = 60
     if config.get("escala") not in TAMANHOS:
@@ -120,6 +134,11 @@ def carregar_config():
         config["ordem"] = "recentes"
     if config.get("seletor") not in ("menu", "windows"):
         config["seletor"] = "menu"
+    if config.get("estilo_console") not in ESTILOS_CONSOLE:
+        config["estilo_console"] = "ps5"
+    if not isinstance(config.get("fundo_padrao"), str):
+        config["fundo_padrao"] = ""
+    config["sons"] = bool(config.get("sons", True))
     return config
 
 
@@ -172,7 +191,6 @@ def janela_da_frente_e_gamebar():
         return False
 
 
-# NUNCA use Select/View ou Start/Menu: em controles como o GameSir, segurar os dois troca o modo
 COMBO = {"l1", "l2", "r1", "r2", "l3", "r3"}
 
 
@@ -254,9 +272,383 @@ def importar_capas(jogos):
         salvar(jogos)
 
 
+# ---------- Ícone Nativo na Bandeja do Sistema (Win32 Shell_NotifyIconW) ----------
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_byte * 16),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class _ICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", wintypes.BOOL),
+        ("xHotspot", wintypes.DWORD),
+        ("yHotspot", wintypes.DWORD),
+        ("hbmMask", wintypes.HBITMAP),
+        ("hbmColor", wintypes.HBITMAP),
+    ]
+
+
+_WNDPROC_TRAY = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC_TRAY),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+def _criar_hicon_controle():
+    """Cria um ícone 32x32 de gamepad em memória para a bandeja do Windows."""
+    try:
+        tam = 32
+        img = Image.new("RGBA", (tam, tam), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((2, 6, 30, 26), radius=8, fill=(52, 114, 245, 255))
+        d.line((10, 12, 10, 20), fill=(255, 255, 255, 255), width=2)
+        d.line((6, 16, 14, 16), fill=(255, 255, 255, 255), width=2)
+        d.ellipse((20, 11, 23, 14), fill=(255, 255, 255, 255))
+        d.ellipse((24, 15, 27, 18), fill=(255, 255, 255, 255))
+
+        bgra = img.tobytes("raw", "BGRA")
+        hbm_color = _GDI32.CreateBitmap(tam, tam, 1, 32, bgra)
+        mask_bytes = bytes([0] * ((tam * tam) // 8))
+        hbm_mask = _GDI32.CreateBitmap(tam, tam, 1, 1, mask_bytes)
+        ii = _ICONINFO(True, 0, 0, hbm_mask, hbm_color)
+        hicon = _USER32.CreateIconIndirect(ctypes.byref(ii))
+        _GDI32.DeleteObject(hbm_color)
+        _GDI32.DeleteObject(hbm_mask)
+        if hicon:
+            return hicon
+    except Exception:
+        pass
+    return _USER32.LoadIconW(None, 32512)
+
+
+class BandejaSistema:
+    """Ícone discreto na bandeja do Windows com menu para abrir ou encerrar o launcher."""
+    WM_TRAY = 0x0400 + 42
+    WM_LBUTTONUP = 0x0202
+    WM_RBUTTONUP = 0x0205
+    WM_CONTEXTMENU = 0x007B
+    WM_DESTROY = 0x0002
+    NIM_ADD = 0x00000000
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+    TPM_RIGHTBUTTON = 0x0002
+    TPM_RETURNCMD = 0x0100
+    ID_ABRIR = 1001
+    ID_SAIR = 1002
+
+    def __init__(self, ao_abrir, ao_sair):
+        self.ao_abrir = ao_abrir
+        self.ao_sair = ao_sair
+        self.hwnd = None
+        self.hicon = None
+        self._ativo = False
+        self._wndproc_ref = None
+        self._thread = threading.Thread(target=self._executar, daemon=True)
+        self._thread.start()
+
+    def _executar(self):
+        try:
+            _USER32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            _USER32.DefWindowProcW.restype = ctypes.c_ssize_t
+            hinst = _KERNEL32.GetModuleHandleW(None)
+            classe = f"LauncherControleTray_{os.getpid()}"
+
+            def wndproc(hwnd, msg, wparam, lparam):
+                if msg == self.WM_TRAY:
+                    ev = lparam & 0xFFFF
+                    if ev == self.WM_LBUTTONUP:
+                        self.ao_abrir()
+                    elif ev in (self.WM_RBUTTONUP, self.WM_CONTEXTMENU):
+                        self._mostrar_menu(hwnd)
+                    return 0
+                if msg == self.WM_DESTROY:
+                    _USER32.PostQuitMessage(0)
+                    return 0
+                return _USER32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = _WNDPROC_TRAY(wndproc)
+            wc = _WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = classe
+            _USER32.RegisterClassExW(ctypes.byref(wc))
+
+            self.hwnd = _USER32.CreateWindowExW(
+                0, classe, "LauncherTray", 0, 0, 0, 0, 0, None, None, hinst, None
+            )
+            if not self.hwnd:
+                return
+            self.hicon = _criar_hicon_controle()
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = self.hwnd
+            nid.uID = 1
+            nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+            nid.uCallbackMessage = self.WM_TRAY
+            nid.hIcon = self.hicon
+            nid.szTip = "Meus Jogos - Launcher"
+            _SHELL32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid))
+            self._ativo = True
+
+            msg = wintypes.MSG()
+            while _USER32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _USER32.TranslateMessage(ctypes.byref(msg))
+                _USER32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            pass
+
+    def _mostrar_menu(self, hwnd):
+        try:
+            menu = _USER32.CreatePopupMenu()
+            _USER32.AppendMenuW(menu, 0, self.ID_ABRIR, "Abrir Meus Jogos")
+            _USER32.AppendMenuW(menu, 0x0800, 0, None)  # separador
+            _USER32.AppendMenuW(menu, 0, self.ID_SAIR, "Encerrar Launcher")
+            pt = wintypes.POINT()
+            _USER32.GetCursorPos(ctypes.byref(pt))
+            _USER32.SetForegroundWindow(hwnd)
+            cmd = _USER32.TrackPopupMenu(
+                menu, self.TPM_RIGHTBUTTON | self.TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None
+            )
+            _USER32.DestroyMenu(menu)
+            if cmd == self.ID_ABRIR:
+                self.ao_abrir()
+            elif cmd == self.ID_SAIR:
+                self.ao_sair()
+        except Exception:
+            pass
+
+    def remover(self):
+        if self._ativo and self.hwnd:
+            self._ativo = False
+            try:
+                nid = _NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                nid.hWnd = self.hwnd
+                nid.uID = 1
+                _SHELL32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
+            except Exception:
+                pass
+            try:
+                _USER32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+
+
+# ---------- Sintetizador Moderno de Sons (Estéreo, FM Suave + Sub-bass) ----------
+class GerenciadorSons:
+    """Sintetiza efeitos sonoros orgânicos e modernos estilo console atual (PS5 / Switch)."""
+
+    def __init__(self, ativo=True):
+        self.ativo = ativo
+        self.sons = {}
+        self._pronto = False
+        self._lock = threading.Lock()
+
+    def _garantir_mixer(self):
+        if not self.ativo:
+            return False
+        with self._lock:
+            if self._pronto and pygame.mixer.get_init():
+                return True
+            try:
+                if not pygame.mixer.get_init():
+                    pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
+                if not self.sons:
+                    self._construir_sons()
+                self._pronto = True
+                return True
+            except pygame.error:
+                self._pronto = False
+                return False
+
+    def preaquecer(self):
+        """Inicializa o áudio em segundo plano para nunca engasgar na primeira interação."""
+        if self.ativo and not self._pronto:
+            threading.Thread(target=self._garantir_mixer, daemon=True).start()
+
+    def _sintetizar_estereo(self, duracao, fn_amostra, volume=0.32, corte_lp=0.34):
+        """Gera áudio estéreo 16-bit com filtragem passa-baixa para timbre quente e aveludado."""
+        taxa = 44100
+        total = int(taxa * duracao)
+        buf = array.array("h")
+        ataque = max(1, int(taxa * 0.012))
+        l_filt = 0.0
+        r_filt = 0.0
+        for i in range(total):
+            t = i / taxa
+            p = i / total
+            env_in = math.sin(min(1.0, i / ataque) * (math.pi / 2))
+            env_out = math.cos(p * (math.pi / 2)) ** 1.65
+            env = env_in * env_out
+
+            esq, dir_ = fn_amostra(t, p)
+            l_filt += corte_lp * (esq - l_filt)
+            r_filt += corte_lp * (dir_ - r_filt)
+
+            sl = max(-32767, min(32767, int(l_filt * env * volume * 32767)))
+            sr = max(-32767, min(32767, int(r_filt * env * volume * 32767)))
+            buf.append(sl)
+            buf.append(sr)
+        return pygame.mixer.Sound(buffer=buf.tobytes())
+
+    def _construir_sons(self):
+        def som_mover(t, p):
+            mod = math.sin(2 * math.pi * 560 * t) * (0.40 * math.exp(-38 * t))
+            corpo = math.sin(2 * math.pi * (285 + 50 * p) * t + mod) * 0.72
+            sub = math.sin(2 * math.pi * (92 - 30 * p) * t) * math.exp(-42 * t) * 0.42
+            s = corpo + sub
+            return s * 0.96, s * 1.04
+
+        self.sons["mover"] = self._sintetizar_estereo(0.055, som_mover, volume=0.25, corte_lp=0.32)
+
+        def som_aba(t, p):
+            f1 = 330.0 + 65.0 * (p ** 0.7)
+            f2 = 495.0 + 97.5 * (p ** 0.7)
+            w1 = math.sin(2 * math.pi * f1 * t) * 0.55
+            w2 = math.sin(2 * math.pi * f2 * t) * 0.35
+            sub = math.sin(2 * math.pi * 108.0 * t) * math.exp(-26 * t) * 0.25
+            return (w1 * 1.05 + w2 * 0.85 + sub), (w1 * 0.85 + w2 * 1.05 + sub)
+
+        self.sons["aba"] = self._sintetizar_estereo(0.11, som_aba, volume=0.25, corte_lp=0.30)
+
+        def som_confirmar(t, p):
+            mod = math.sin(2 * math.pi * 587.33 * t) * (0.28 * math.exp(-16 * t))
+            n1 = math.sin(2 * math.pi * 293.66 * t + mod) * 0.48
+            n2 = math.sin(2 * math.pi * 440.00 * t) * 0.36 * min(1.0, p * 4.0)
+            n3 = math.sin(2 * math.pi * 659.25 * t) * 0.22 * min(1.0, p * 2.8)
+            sub = math.sin(2 * math.pi * (82.0 - 18.0 * p) * t) * math.exp(-20 * t) * 0.38
+            return (n1 + n2 * 1.08 + n3 * 0.92 + sub), (n1 + n2 * 0.92 + n3 * 1.08 + sub)
+
+        self.sons["confirmar"] = self._sintetizar_estereo(0.22, som_confirmar, volume=0.29, corte_lp=0.33)
+
+        def som_voltar(t, p):
+            curva = 1.0 - math.exp(-6.5 * p)
+            fase1 = 2 * math.pi * (415.30 * t - 138.0 * (t - (1.0 - math.exp(-6.5 * p)) / 6.5 * 0.24))
+            fase2 = 2 * math.pi * (622.25 * t - 207.0 * (t - (1.0 - math.exp(-6.5 * p)) / 6.5 * 0.24))
+            n1 = math.sin(fase1) * 0.56
+            n2 = math.sin(fase2) * 0.24 * (1.0 - curva * 0.6)
+            sub = math.sin(2 * math.pi * (98.0 - 24.0 * curva) * t) * math.exp(-18 * t) * 0.34
+            return (n1 + n2 * 1.05 + sub), (n1 + n2 * 0.95 + sub)
+
+        self.sons["voltar"] = self._sintetizar_estereo(0.24, som_voltar, volume=0.26, corte_lp=0.29)
+
+        def som_abrir_jogo(t, p):
+            swell = math.sin(min(1.0, p * 2.1) * (math.pi / 2))
+            sub = math.sin(2 * math.pi * (65.41 + 6.0 * p) * t) * 0.44
+            g1 = math.sin(2 * math.pi * 146.83 * t) * 0.34
+            g2 = math.sin(2 * math.pi * 220.00 * t) * 0.30 * swell
+            g3 = math.sin(2 * math.pi * 329.63 * t) * 0.24 * swell
+            g4 = math.sin(2 * math.pi * 369.99 * t) * 0.18 * (swell ** 1.35)
+            esq = sub + g1 + g2 * 1.12 + g3 * 0.88 + g4 * 1.05
+            dir_ = sub + g1 + g2 * 0.88 + g3 * 1.12 + g4 * 0.95
+            return esq, dir_
+
+        self.sons["abrir_jogo"] = self._sintetizar_estereo(0.56, som_abrir_jogo, volume=0.33, corte_lp=0.27)
+
+        def som_aviso(t, p):
+            pulso = math.sin(min(1.0, p / 0.42) * math.pi) if p < 0.42 else math.sin(min(1.0, (p - 0.45) / 0.55) * math.pi)
+            w = math.sin(2 * math.pi * 246.94 * t) * 0.60 + math.sin(2 * math.pi * 123.47 * t) * 0.36
+            s = w * max(0.0, pulso)
+            return s, s
+
+        self.sons["aviso"] = self._sintetizar_estereo(0.20, som_aviso, volume=0.25, corte_lp=0.28)
+
+    def tocar(self, nome):
+        if not self.ativo:
+            return
+        if self._garantir_mixer():
+            som = self.sons.get(nome)
+            if som:
+                try:
+                    som.play()
+                except pygame.error:
+                    pass
+
+    def dormir(self):
+        """Libera recursos de áudio quando o launcher vai para segundo plano."""
+        with self._lock:
+            self.sons.clear()
+            self._pronto = False
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.quit()
+            except pygame.error:
+                pass
+
+
+# ---------- Processamento de Imagens, Cache em Disco e Fundo Estático ----------
 _MASCARAS = collections.OrderedDict()
 _MASCARAS_LOCK = threading.Lock()
 _LUTS_FUNDO = {}
+
+
+def _caminho_cache_disco(caminho, tag):
+    """Retorna o caminho de miniatura pré-processada em capas/.cache/ para abertura instantânea."""
+    try:
+        st = os.stat(caminho)
+        chave = f"{os.path.abspath(caminho)}|{st.st_mtime_ns}|{st.st_size}|{tag}".encode("utf-8")
+        digest = hashlib.blake2b(chave, digest_size=12).hexdigest()
+        return os.path.join(PASTA_CACHE, f"{digest}.webp")
+    except OSError:
+        return None
+
+
+def _ler_cache_disco(caminho_cache, modo="RGBA"):
+    if not caminho_cache or not os.path.isfile(caminho_cache):
+        return None
+    try:
+        with Image.open(caminho_cache) as img:
+            return img.convert(modo)
+    except Exception:
+        return None
+
+
+def _gravar_cache_disco(caminho_cache, imagem, qualidade=90):
+    if not caminho_cache or imagem is None:
+        return
+    try:
+        os.makedirs(PASTA_CACHE, exist_ok=True)
+        tmp = f"{caminho_cache}.{threading.get_ident()}.tmp"
+        imagem.save(tmp, "WEBP", quality=qualidade, method=0)
+        os.replace(tmp, caminho_cache)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 def arredondar(imagem, raio):
@@ -268,7 +660,6 @@ def arredondar(imagem, raio):
         if mascara is not None:
             _MASCARAS.move_to_end(chave)
     if mascara is None:
-        # 2x supersampling reduz em 4x o consumo de RAM e CPU mantendo bordas suaves
         bruta = Image.new("L", (w * 2, h * 2), 0)
         ImageDraw.Draw(bruta).rounded_rectangle((0, 0, w * 2 - 1, h * 2 - 1), raio * 2, fill=255)
         mascara = bruta.resize((w, h), Image.LANCZOS)
@@ -285,34 +676,48 @@ def arredondar(imagem, raio):
 def lut_tema(tema):
     lut = _LUTS_FUNDO.get(tema)
     if lut is None:
-        hex_cor = TEMAS[tema][0].lstrip("#")
-        r0, g0, b0 = (int(hex_cor[i:i + 2], 16) for i in (0, 2, 4))
-        lut = ([int(v * 0.45 + r0 * 0.55 + 0.5) for v in range(256)] +
-               [int(v * 0.45 + g0 * 0.55 + 0.5) for v in range(256)] +
-               [int(v * 0.45 + b0 * 0.55 + 0.5) for v in range(256)])
+        if tema == "claro":
+            r0, g0, b0 = 242, 246, 252
+            peso_arte = 0.34
+        else:
+            hex_cor = TEMAS[tema][0].lstrip("#")
+            r0, g0, b0 = (int(hex_cor[i:i + 2], 16) for i in (0, 2, 4))
+            peso_arte = 0.45
+        peso_base = 1.0 - peso_arte
+        lut = ([int(v * peso_arte + r0 * peso_base + 0.5) for v in range(256)] +
+               [int(v * peso_arte + g0 * peso_base + 0.5) for v in range(256)] +
+               [int(v * peso_arte + b0 * peso_base + 0.5) for v in range(256)])
         _LUTS_FUNDO[tema] = lut
     return lut
 
 
 def preparar_capa_pil(caminho, w, h):
+    cache_path = _caminho_cache_disco(caminho, f"capa_{w}x{h}")
+    em_disco = _ler_cache_disco(cache_path, "RGBA")
+    if em_disco is not None:
+        return em_disco
     try:
         with Image.open(caminho) as img:
             img.draft("RGB", (w * 2, h * 2))
             rgb = img.convert("RGB")
-        # Pré-redução rápida evita picos de RAM/CPU ao redimensionar capas 4K
         if rgb.width > w * 2 or rgb.height > h * 2:
             rgb.thumbnail((w * 2, h * 2), Image.BILINEAR)
         ajustada = ImageOps.fit(rgb, (w, h), method=Image.LANCZOS)
-        return arredondar(ajustada, w // 16)
+        resultado = arredondar(ajustada, w // 16)
+        _gravar_cache_disco(cache_path, resultado, qualidade=92)
+        return resultado
     except Exception:
         return None
 
 
 def preparar_fundo_pil(caminho, w, h, tema, rgba=False):
+    escala = min(1.0, 1280 / max(1, w), 720 / max(1, h))
+    tw, th = max(1, int(w * escala)), max(1, int(h * escala))
+    cache_path = _caminho_cache_disco(caminho, f"fundo_{tw}x{th}_{tema}")
+    em_disco = _ler_cache_disco(cache_path, "RGBA" if rgba else "RGB")
+    if em_disco is not None:
+        return em_disco
     try:
-        # Limita a resolução interna do fundo para economizar VRAM/RAM (a GPU escala suavemente)
-        escala = min(1.0, 1280 / max(1, w), 720 / max(1, h))
-        tw, th = max(1, int(w * escala)), max(1, int(h * escala))
         with Image.open(caminho) as img:
             img.draft("RGB", (tw * 2, th * 2))
             rgb = img.convert("RGB")
@@ -320,9 +725,97 @@ def preparar_fundo_pil(caminho, w, h, tema, rgba=False):
             rgb.thumbnail((tw * 2, th * 2), Image.BILINEAR)
         arte = ImageOps.fit(rgb, (tw, th), method=Image.BILINEAR)
         resultado = arte.point(lut_tema(tema))
+        _gravar_cache_disco(cache_path, resultado, qualidade=88)
         return resultado.convert("RGBA") if rgba else resultado
     except Exception:
         return None
+
+
+def _paleta_ondas(tema, estilo):
+    if tema == "escuro":
+        if estilo == "ps5":
+            return (8, 13, 26), (16, 28, 56), (34, 92, 210), (115, 185, 255)
+        if estilo == "xbox":
+            return (8, 17, 12), (14, 34, 22), (24, 128, 60), (96, 220, 132)
+        return (11, 14, 21), (20, 26, 38), (56, 70, 98), (150, 170, 205)
+    else:
+        if estilo == "ps5":
+            return (238, 244, 253), (218, 231, 250), (120, 170, 245), (42, 108, 228)
+        if estilo == "xbox":
+            return (237, 247, 240), (214, 237, 222), (110, 195, 140), (28, 148, 72)
+        return (240, 243, 249), (222, 228, 240), (155, 168, 192), (82, 98, 128)
+
+
+def gerar_fundo_console_estatico(tema, estilo, w=1280, h=720):
+    """Fundo estático em alta definição com ondas suaves de seda."""
+    cor_topo, cor_base, cor_seda, cor_brilho = _paleta_ondas(tema, estilo)
+    escuro = tema == "escuro"
+    fase = 0.95
+
+    grad = Image.new("RGB", (1, h))
+    px = []
+    for y in range(h):
+        t = y / max(1, h - 1)
+        s = t * t * (3.0 - 2.0 * t)
+        r = int(cor_topo[0] + (cor_base[0] - cor_topo[0]) * s)
+        g = int(cor_topo[1] + (cor_base[1] - cor_topo[1]) * s)
+        b = int(cor_topo[2] + (cor_base[2] - cor_topo[2]) * s)
+        px.append((r, g, b))
+    grad.putdata(px)
+    img = grad.resize((w, h), Image.BILINEAR).convert("RGBA")
+
+    luz = Image.new("RGBA", (w // 2, h // 2), (0, 0, 0, 0))
+    dl = ImageDraw.Draw(luz)
+    dl.ellipse((int(w * 0.05), -int(h * 0.12), int(w * 0.48), int(h * 0.34)),
+               fill=(*cor_seda, 52 if escuro else 58))
+    luz = luz.filter(ImageFilter.GaussianBlur(radius=max(24, w // 14))).resize((w, h), Image.BILINEAR)
+    img = Image.alpha_composite(img, luz)
+
+    passos = 320
+    xs = [w * i / passos for i in range(passos + 1)]
+    camadas = [
+        (0.54, 0.068, 0.022, 1.0, 2.0, 1.0, 0.0, 42 if escuro else 46, 95 if escuro else 105),
+        (0.61, 0.055, 0.018, 1.0, 1.5, -1.0, 1.35, 34 if escuro else 38, 115 if escuro else 125),
+        (0.68, 0.044, 0.015, 1.5, 2.5, 1.0, 2.70, 26 if escuro else 30, 85 if escuro else 95),
+    ]
+
+    for y0, a1, a2, f1, f2, df, off, alfa_corpo, alfa_fio in camadas:
+        pts = []
+        for x in xs:
+            u = x / w
+            y = h * (
+                y0
+                + a1 * math.sin(u * 2.0 * math.pi * f1 + df * fase + off)
+                + a2 * math.cos(u * 2.0 * math.pi * f2 - df * fase * 0.5 + off * 0.7)
+            )
+            pts.append((x, y))
+
+        fita = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        dfita = ImageDraw.Draw(fita)
+        for desloc_y, a_fator in ((0, 0.55), (h * 0.028, 0.35), (h * 0.065, 0.20)):
+            poly = [(0.0, float(h))] + [(x, y + desloc_y) for x, y in pts] + [(float(w), float(h))]
+            dfita.polygon(poly, fill=(*cor_seda, int(alfa_corpo * a_fator)))
+
+        dfita.line(pts, fill=(*cor_seda, int(alfa_fio * 0.45)), width=max(4, h // 110))
+        dfita.line(pts, fill=(*cor_brilho, alfa_fio), width=max(2, h // 260))
+
+        fita = fita.filter(ImageFilter.GaussianBlur(radius=1.1))
+        img = Image.alpha_composite(img, fita)
+
+    return img
+
+
+def _bezier_cubica(p0, p1, p2, p3, passos=28):
+    pts = []
+    for i in range(1, passos + 1):
+        t = i / passos
+        mt = 1.0 - t
+        mt2 = mt * mt
+        t2 = t * t
+        x = mt2 * mt * p0[0] + 3.0 * mt2 * t * p1[0] + 3.0 * mt * t2 * p2[0] + t2 * t * p3[0]
+        y = mt2 * mt * p0[1] + 3.0 * mt2 * t * p1[1] + 3.0 * mt * t2 * p2[1] + t2 * t * p3[1]
+        pts.append((x, y))
+    return pts
 
 
 def anel(w, h, cor, espessura, raio):
@@ -417,39 +910,58 @@ def iniciar_programa(caminho):
         os.environ.update(guardadas)
 
 
+def liberar_memoria_windows():
+    """Solicita ao Windows a compactação do working set quando o app está em segundo plano."""
+    try:
+        proc = _KERNEL32.GetCurrentProcess()
+        _KERNEL32.SetProcessWorkingSetSize(proc, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
 TODOS, FAVORITOS = "Todos", "Favoritos"
 
 
 class Launcher:
-    def __init__(self):
+    def __init__(self, usar_canvas_tk=True):
         self.biblioteca = carregar()     # todos os jogos
         importar_capas(self.biblioteca)
         config = carregar_config()
         self.ordem = config["ordem"]
         self.seletor = config["seletor"]
+        self.estilo_console = config["estilo_console"]
+        self.fundo_padrao = config["fundo_padrao"]
+        self.sons_ativos = config["sons"]
+        self.som = GerenciadorSons(ativo=self.sons_ativos)
+
         self.dialogo_aberto = False
         self.ultima_pasta = ""
-        self.dono = None            # controle que está usando o menu
+        self.dono = None            # instance_id do controle prioritário (1º conectado)
         self.ultimo_erro = ("", 0.0)
         self.encerrando = False
         self.ultima_atividade = 0.0
         self.mostrado_em = 0.0
         ordenar(self.biblioteca, self.ordem)
         self.aba = TODOS
-        self.jogos = list(self.biblioteca)  # jogos da aba atual
-        self.fator_rolagem = 0.0  # 1.0 no início do deslize até 0.0 no destino
+        self.jogos = list(self.biblioteca)
+        self.fator_rolagem = 0.0
         self.rolando = None
-        self.deslocamento = 0.0   # animação das instruções (1 = abaixo da tela)
+        self.deslocamento = 0.0
         self.animacao = None
         self.sel = 0
         self.visivel = False
+
+        # Gerenciamento robusto de múltiplos controles (Bluetooth, Dongle & Cabo)
         self.controles = []
+        self.controles_por_id = {}   # instance_id -> dict(ctrl, joy, nome)
+        self.ordem_conexao = []      # [instance_id_1, instance_id_2, ...] (1º tem prioridade)
         self.estado_controles = None
         self.proxima_checagem_controles = 0.0
         self.proxima_checagem_foco = 0.0
         self.antes = {}
         self.repetir_em = 0
-        self.jogo = None          # jogo aberto por este launcher
+
+        self.jogo = None
         self.confirmando = False
         self.menu_fps = False
         self.opcao_fps = 0
@@ -458,15 +970,17 @@ class Launcher:
         self.proxima_checagem_frente = 0.0
         self.ultimo_pid_titulo_frente = (0, "")
         self.relogio_preciso = False
-        self.painel = None        # menu de opções, navegador de arquivos ou teclado
-        self.sumidos = set()      # jogos cujo arquivo não existe mais
+        self.painel = None
+        self.sumidos = set()
         self.pil_cache = collections.OrderedDict()
         self.pil_fila = collections.deque()
+        self.pil_em_andamento = set()
         self.pil_lock = threading.Lock()
         self.pil_evento = threading.Event()
-        self._worker_iniciado = False
+        self._workers_iniciados = False
         self._fundo_rgba_worker = False
-        self.alvos = []           # processos que serão encerrados se confirmar
+        self._sujo = True
+        self.alvos = []
         self.nome_alvo = ""
         self.tema = config["tema"]
         self.fps = config["fps"]
@@ -475,16 +989,17 @@ class Launcher:
         for j in self.biblioteca:
             if j.get("categoria") and j["categoria"] not in self.categorias:
                 self.categorias.append(j["categoria"])
-        self.legendas = False  # sempre começa oculto; X ou H mostra
+        self.legendas = False
         self.ultimo_na_frente = (None, "")
         self.teve_foco = False
         self.frente_ao_mostrar = 0
-        self.janela_anterior = None  # para onde o botão B devolve
+        self.janela_anterior = None
         self.ultima_janela = None
         self.fora_desde = None
-        self.pedido_abrir = None  # avisa quando o atalho é usado de novo
+        self.pedido_abrir = None
+        self.toast_texto = ""
+        self.toast_ate = 0.0
 
-        # controle de itens do canvas para evitar redesenhar a tela inteira a cada quadro
         self.id_fundo = None
         self.fundo_atual = None
         self.id_relogio = None
@@ -503,37 +1018,51 @@ class Launcher:
         self.root.configure(bg=TEMAS[self.tema][0])
         self.root.protocol("WM_DELETE_WINDOW", self.esconder)
 
-        self.tela = tk.Canvas(self.root, bg=TEMAS[self.tema][0], highlightthickness=0)
-        self.tela.pack(fill="both", expand=True)
-        self.tela.bind("<Configure>", lambda e: self.desenhar())
-        self.tela.bind("<Motion>", self.mouse_moveu)
-        self.tela.tag_bind("btn_fps", "<Button-1>", lambda e: self.abrir_menu_fps())
-        self.tela.tag_bind("fps_60", "<Button-1>", lambda e: self.definir_fps(60))
-        self.tela.tag_bind("fps_ilimitado", "<Button-1>", lambda e: self.definir_fps(0))
+        # Ícone na bandeja do sistema (abrir / encerrar)
+        self.bandeja = BandejaSistema(
+            ao_abrir=lambda: self.root.after(0, self.mostrar) if not self.encerrando else None,
+            ao_sair=lambda: self.root.after(0, self.encerrar) if not self.encerrando else None,
+        )
+
+        self.tela = None
         self.posicao_mouse = None
         self.sumir_mouse = None
+        if usar_canvas_tk:
+            self.tela = tk.Canvas(self.root, bg=TEMAS[self.tema][0], highlightthickness=0)
+            self.tela.pack(fill="both", expand=True)
+            self.tela.bind("<Configure>", lambda e: self.desenhar())
+            self.tela.bind("<Motion>", self.mouse_moveu)
+            self.tela.tag_bind("btn_fps", "<Button-1>", lambda e: self.abrir_menu_fps())
+            self.tela.tag_bind("fps_60", "<Button-1>", lambda e: self.definir_fps(60))
+            self.tela.tag_bind("fps_ilimitado", "<Button-1>", lambda e: self.definir_fps(0))
 
-        self.root.bind("<Left>", lambda e: self.mover(-1))
-        self.root.bind("<Right>", lambda e: self.mover(1))
-        self.root.bind("<Return>", lambda e: self.confirmar())
-        self.root.bind("<Escape>", lambda e: self.voltar())
-        self.root.bind("<Up>", lambda e: self.mover_vertical(-1))
-        self.root.bind("<Down>", lambda e: self.mover_vertical(1))
-        self.root.bind("o", lambda e: self.menu_opcoes())
-        self.root.bind("c", lambda e: self.escolher_capa())
-        self.root.bind("<F2>", lambda e: self.renomear())
-        self.root.bind("f", lambda e: self.escolher_fundo())
-        self.root.bind("<F3>", lambda e: self.remover_fundo())
-        self.root.bind("t", lambda e: self.trocar_tema())
-        self.root.bind("h", lambda e: self.alternar_legendas())
-        self.root.bind("m", lambda e: self.abrir_menu_fps())
-        self.root.bind("<F4>", lambda e: self.abrir_menu_fps())
-        self.root.bind("<Insert>", lambda e: self.adicionar())
-        self.root.bind("<Delete>", lambda e: self.remover())
-        self.root.bind("<Control-q>", lambda e: self.encerrar())
+            self.root.bind("<Left>", lambda e: self.mover(-1))
+            self.root.bind("<Right>", lambda e: self.mover(1))
+            self.root.bind("<Return>", lambda e: self.confirmar())
+            self.root.bind("<Escape>", lambda e: self.voltar())
+            self.root.bind("<Up>", lambda e: self.mover_vertical(-1))
+            self.root.bind("<Down>", lambda e: self.mover_vertical(1))
+            self.root.bind("o", lambda e: self.menu_opcoes())
+            self.root.bind("c", lambda e: self.escolher_capa())
+            self.root.bind("<F2>", lambda e: self.renomear())
+            self.root.bind("f", lambda e: self.escolher_fundo())
+            self.root.bind("<F3>", lambda e: self.remover_fundo())
+            self.root.bind("t", lambda e: self.trocar_tema())
+            self.root.bind("h", lambda e: self.alternar_legendas())
+            self.root.bind("m", lambda e: self.abrir_menu_fps())
+            self.root.bind("<F4>", lambda e: self.abrir_menu_fps())
+            self.root.bind("<Insert>", lambda e: self.adicionar())
+            self.root.bind("<Delete>", lambda e: self.remover())
+            self.root.bind("<Control-q>", lambda e: self.encerrar())
 
-        pygame.display.init()  # necessário para processar eventos; não cria janela
+        pygame.display.init()
+        pygame.joystick.init()
         controller.init()
+
+    def notificar(self, texto, duracao=2.4):
+        self.toast_texto = texto
+        self.toast_ate = time.perf_counter() + duracao
+        self.desenhar()
 
     def tem_grab(self):
         try:
@@ -549,11 +1078,16 @@ class Launcher:
         self.visivel = False
         self.pil_evento.set()
         self.precisao_do_relogio(False)
-        for p in self.controles:
+        self.som.dormir()
+        if self.bandeja:
+            self.bandeja.remover()
+        for info in self.controles_por_id.values():
             try:
-                p.quit()
+                info["ctrl"].quit()
             except Exception:
                 pass
+        self.controles_por_id.clear()
+        self.ordem_conexao.clear()
         self.controles = []
         try:
             self.esconder()
@@ -571,7 +1105,6 @@ class Launcher:
 
     # ---------- taxa de quadros ----------
     def precisao_do_relogio(self, ligar):
-        """Sem isso o Windows arredonda as esperas para ~15 ms e a animação engasga."""
         if ligar != self.relogio_preciso:
             try:
                 winmm = ctypes.windll.winmm
@@ -591,15 +1124,17 @@ class Launcher:
             return
         self.menu_fps = not self.menu_fps
         self.opcao_fps = 0 if self.fps == 60 else 1
+        self.som.tocar("confirmar")
         self.desenhar()
 
     def definir_fps(self, valor):
         self.fps = 60 if valor == 60 else 0
         self.menu_fps = False
+        self.som.tocar("confirmar")
         self.salvar_config()
         self.desenhar()
 
-    # ---------- cache e pré-carregamento em segundo plano ----------
+    # ---------- cache e pré-carregamento paralelo em segundo plano ----------
     def guardar_no_cache(self, chave, valor):
         self.cache[chave] = valor
         if valor:
@@ -614,18 +1149,21 @@ class Launcher:
         self.pixels_no_cache = 0
         with self.pil_lock:
             self.pil_cache.clear()
+            self.pil_fila.clear()
+            self.pil_em_andamento.clear()
         self.fundo_atual = None
 
-    def _garantir_worker(self):
-        if not self._worker_iniciado:
-            self._worker_iniciado = True
-            threading.Thread(target=self._worker_imagens, daemon=True).start()
+    def _garantir_workers(self):
+        if not self._workers_iniciados:
+            self._workers_iniciados = True
+            for _ in range(4):
+                threading.Thread(target=self._worker_imagens, daemon=True).start()
 
     def _enfileirar_pil(self, tarefa, urgente=False):
-        self._garantir_worker()
+        self._garantir_workers()
         chave = tarefa[0]
         with self.pil_lock:
-            if chave in self.pil_cache:
+            if chave in self.pil_cache or chave in self.pil_em_andamento:
                 return
             if any(t[0] == chave for t in self.pil_fila):
                 if urgente:
@@ -647,53 +1185,70 @@ class Launcher:
                         self.pil_evento.clear()
                         break
                     tarefa = self.pil_fila.popleft()
-                chave = tarefa[0]
-                with self.pil_lock:
-                    ja_tem = chave in self.pil_cache
-                if ja_tem or chave in self.cache:
-                    continue
-                if tarefa[1] == "capa":
-                    _, _, caminho, w, h = tarefa
-                    img = preparar_capa_pil(caminho, w, h)
-                else:
-                    _, _, caminho, w, h, tema = tarefa
-                    img = preparar_fundo_pil(caminho, w, h, tema, rgba=self._fundo_rgba_worker)
+                    chave = tarefa[0]
+                    if chave in self.pil_cache or chave in self.pil_em_andamento or chave in self.cache:
+                        continue
+                    self.pil_em_andamento.add(chave)
+
+                try:
+                    tipo = tarefa[1]
+                    if tipo == "capa":
+                        _, _, caminho, w, h = tarefa
+                        img = preparar_capa_pil(caminho, w, h)
+                    elif tipo == "fundo":
+                        _, _, caminho, w, h, tema = tarefa
+                        img = preparar_fundo_pil(caminho, w, h, tema, rgba=self._fundo_rgba_worker)
+                    else:
+                        img = None
+                finally:
+                    with self.pil_lock:
+                        self.pil_em_andamento.discard(chave)
+
                 if not self.visivel:
                     continue
                 with self.pil_lock:
                     self.pil_cache[chave] = img
                     self.pil_cache.move_to_end(chave)
-                    while len(self.pil_cache) > 48:
+                    while len(self.pil_cache) > 96:
                         self.pil_cache.popitem(last=False)
+                self._sujo = True
 
     def agendar_precarregamento(self, L, A, w, h, grande, incluir_fundos=True):
-        if not self.visivel or not self.jogos:
+        if not self.visivel:
             return
-        self._garantir_worker()
-        total = len(self.jogos)
-        ordem = [self.sel]
-        for dist in range(1, min(total, 6)):
-            for idx in ((self.sel + dist) % total, (self.sel - dist) % total):
-                if idx not in ordem:
-                    ordem.append(idx)
-
+        self._garantir_workers()
         fila = collections.deque()
-        for pos, idx in enumerate(ordem):
-            jogo = self.jogos[idx]
-            if jogo.get("capa"):
-                caminho = caminho_da_capa(jogo["capa"])
-                if pos <= 4:
+
+        if incluir_fundos and self.fundo_padrao:
+            caminho_fp = caminho_da_capa(self.fundo_padrao)
+            chave_fp = ("fundo", caminho_fp, L, A, self.tema)
+            if chave_fp not in self.cache:
+                fila.append((chave_fp, "fundo", caminho_fp, L, A, self.tema))
+
+        if self.jogos:
+            total = len(self.jogos)
+            ordem = [self.sel]
+            for dist in range(1, total):
+                for idx in ((self.sel + dist) % total, (self.sel - dist) % total):
+                    if idx not in ordem:
+                        ordem.append(idx)
+
+            for pos, idx in enumerate(ordem):
+                jogo = self.jogos[idx]
+                if jogo.get("capa"):
+                    caminho = caminho_da_capa(jogo["capa"])
                     chave_g = (caminho, grande[0], grande[1])
                     if chave_g not in self.cache:
                         fila.append((chave_g, "capa", caminho, grande[0], grande[1]))
-                chave_n = (caminho, w, h)
-                if chave_n not in self.cache:
-                    fila.append((chave_n, "capa", caminho, w, h))
-            if incluir_fundos and jogo.get("fundo") and pos <= 2:
-                caminho_f = caminho_da_capa(jogo["fundo"])
-                chave_f = ("fundo", caminho_f, L, A, self.tema)
-                if chave_f not in self.cache:
-                    fila.append((chave_f, "fundo", caminho_f, L, A, self.tema))
+                    if w != grande[0] or h != grande[1]:
+                        chave_n = (caminho, w, h)
+                        if chave_n not in self.cache:
+                            fila.append((chave_n, "capa", caminho, w, h))
+                if incluir_fundos and jogo.get("fundo") and pos <= 3:
+                    caminho_f = caminho_da_capa(jogo["fundo"])
+                    chave_f = ("fundo", caminho_f, L, A, self.tema)
+                    if chave_f not in self.cache:
+                        fila.append((chave_f, "fundo", caminho_f, L, A, self.tema))
 
         with self.pil_lock:
             self.pil_fila = fila
@@ -717,17 +1272,37 @@ class Launcher:
     def salvar_config(self):
         try:
             with open(CONFIG, "w", encoding="utf-8") as f:
-                json.dump({"tema": self.tema, "legendas": self.legendas, "fps": self.fps,
-                           "escala": self.escala,
-                           "categorias": self.categorias, "ordem": self.ordem,
-                           "seletor": self.seletor}, f, ensure_ascii=False)
+                json.dump({
+                    "tema": self.tema,
+                    "legendas": self.legendas,
+                    "fps": self.fps,
+                    "escala": self.escala,
+                    "categorias": self.categorias,
+                    "ordem": self.ordem,
+                    "seletor": self.seletor,
+                    "estilo_console": self.estilo_console,
+                    "fundo_padrao": self.fundo_padrao,
+                    "sons": self.sons_ativos,
+                }, f, ensure_ascii=False)
         except OSError:
             pass
+
+    def alternar_sons(self):
+        self.sons_ativos = not self.sons_ativos
+        self.som.ativo = self.sons_ativos
+        self.salvar_config()
+        if self.sons_ativos:
+            self.som.tocar("confirmar")
+            self.notificar("Sons do menu ativados")
+        else:
+            self.som.dormir()
+            self.notificar("Sons do menu desativados")
 
     def alternar_legendas(self):
         if self.painel or self.menu_fps:
             return
         self.legendas = not self.legendas
+        self.som.tocar("aba")
         self.salvar_config()
         if self.animacao:
             self.root.after_cancel(self.animacao)
@@ -744,7 +1319,7 @@ class Launcher:
         inicio_quadro = time.monotonic()
         andamento = min(1.0, (inicio_quadro - inicio) / 0.25)
         self.deslocamento = (1 - andamento) ** 3
-        if self.id_legenda:
+        if self.id_legenda and self.tela:
             L, A = self.tela.winfo_width(), self.tela.winfo_height()
             self.tela.coords(self.id_legenda, L / 2, A * (.955 + .08 * self.deslocamento))
         else:
@@ -756,9 +1331,11 @@ class Launcher:
         if self.painel or self.menu_fps:
             return
         self.tema = "escuro" if self.tema == "claro" else "claro"
+        self.som.tocar("aba")
         self.salvar_config()
         self.root.configure(bg=TEMAS[self.tema][0])
-        self.tela.configure(bg=TEMAS[self.tema][0])
+        if self.tela:
+            self.tela.configure(bg=TEMAS[self.tema][0])
         self.desenhar()
 
     def capa(self, caminho, w, h):
@@ -805,6 +1382,8 @@ class Launcher:
         return w, h, passo, grande, posicoes
 
     def atualizar_cartas(self):
+        if not self.tela:
+            return
         fator = round(self.fator_rolagem, 4)
         if fator == self.ultimo_fator_desenhado:
             return
@@ -815,13 +1394,15 @@ class Launcher:
             self.posicoes_cartas[idx] = x
 
     def desenhar(self):
+        if not self.tela:
+            return
         t = self.tela
         L, A = t.winfo_width(), t.winfo_height()
         if A < 100 or not self.visivel:
             return
         _, CARTAO, DESTAQUE, TEXTO, SUAVE = TEMAS[self.tema]
 
-        arte = self.jogos[self.sel].get("fundo") if self.jogos else None
+        arte = (self.jogos[self.sel].get("fundo") if self.jogos else None) or self.fundo_padrao or None
         imagem = self.fundo(caminho_da_capa(arte), L, A) if arte else None
         if (imagem, L, A) != self.fundo_atual:
             if imagem:
@@ -861,25 +1442,6 @@ class Launcher:
             self.desenhar_painel(texto, L, A, TEMAS[self.tema])
             return
 
-        if self.menu_fps:
-            texto(L / 2, A * .36, "Taxa de quadros", .05, negrito=True)
-            texto(L / 2, A * .44, "Escolha o limite de atualização das animações", .024, SUAVE)
-            opcoes = [("60 Hz", 0, "fps_60"), ("Ilimitado", 1, "fps_ilimitado")]
-            for rotulo, idx, tag_op in opcoes:
-                ativo = self.opcao_fps == idx
-                cx = L * (.41 if idx == 0 else .59)
-                cy = A * .56
-                bw, bh = int(L * .14), int(A * .085)
-                cor_fundo = DESTAQUE if ativo else CARTAO
-                cor_texto = "#ffffff" if ativo else TEXTO
-                t.create_image(cx, cy, image=self.bloco(bw, bh, cor_fundo, bh // 4),
-                               tags=("conteudo", tag_op))
-                texto(cx, cy, rotulo, .028, cor_texto, negrito=ativo,
-                      tags=("conteudo", tag_op))
-            texto(L / 2, A * .69, "◄ ► escolher   ·   A / Enter confirmar   ·   B / Esc voltar",
-                  .024, DESTAQUE)
-            return
-
         if not self.jogos:
             texto(L / 2, A / 2, "Nenhum jogo ainda. Aperte Start ou Insert para adicionar.", .03)
             return
@@ -892,20 +1454,12 @@ class Launcher:
             x_novo = posicoes_alvo[i]
             dx = self.deslocamentos_cartas.get(i, 0.0) if self.fator_rolagem else 0.0
             x = x_novo + dx * self.fator_rolagem
-            y = A * .47
+            y = A * .468
             if (max(x, x_novo) + cw / 2 < -passo
                     or min(x, x_novo) - cw / 2 > L + passo):
                 continue
             self.posicoes_cartas[i] = x
             raio = cw // 16
-            sumido = jogo["caminho"] in self.sumidos
-            if escolhido:
-                b = max(3, int(A * .005))
-                vao = max(3, int(A * .006))
-                id1 = t.create_image(x, y, image=self.contorno(
-                    cw + 2 * (b + vao), ch + 2 * (b + vao), DESTAQUE, b, raio + b + vao),
-                    tags=("conteudo",))
-                self.itens_cartas.append((i, id1, x_novo, dx, y))
             imagem_capa = (self.capa(caminho_da_capa(jogo["capa"]), cw, ch)
                            if jogo.get("capa") else None)
             if imagem_capa:
@@ -916,52 +1470,16 @@ class Launcher:
                                           tags=("conteudo",))
                 id_txt = texto(x, y, jogo["nome"], .028, negrito=True, width=cw * .85)
                 self.itens_cartas.extend([(i, id_bloco, x_novo, dx, y), (i, id_txt, x_novo, dx, y)])
-            if sumido:
-                px, py, d = cw // 2 - int(A * .028), ch // 2 - int(A * .028), int(A * .036)
-                selo = t.create_image(x + px, y - py, tags=("conteudo",),
-                                      image=self.bloco(d, d, "#e0453a", d // 2))
-                sinal = texto(x + px, y - py, "!", .024, "#ffffff", negrito=True)
-                self.itens_cartas.extend([(i, selo, x_novo + px, dx, y - py),
-                                          (i, sinal, x_novo + px, dx, y - py)])
 
-        ultimo = self.jogos[self.sel].get("ultimo")
-        if self.jogos[self.sel]["caminho"] in self.sumidos:
-            texto(L / 2, A * .79, "ARQUIVO NÃO ENCONTRADO  ·  A para localizar", .018,
-                  "#e0453a", negrito=True)
-        elif ultimo:
-            recente = ultimo == max(j.get("ultimo", 0) for j in self.jogos)
-            rotulo = "JOGADO RECENTEMENTE" if recente else "JOGADO"
-            texto(L / 2, A * .79, f"{rotulo}  ·  {ha_quanto_tempo(ultimo)}", .018,
-                  DESTAQUE, negrito=True)
-
-        total = len(self.jogos)
-        largura, meio = L * .12, A * .905
-        espessura = max(2, int(A * .004))
-        inicio = L / 2 - largura / 2
-        parte = max(largura / total, espessura * 3)
-        marca = inicio + (largura - parte) * (self.sel / max(1, total - 1))
-        for x0, comprimento, cor in ((inicio, largura, CARTAO), (marca, parte, DESTAQUE)):
-            t.create_image(int(x0), int(meio), anchor="w", tags=("conteudo",), image=self.bloco(
-                max(1, int(comprimento)), espessura, cor, espessura // 2))
-        texto(L * .94, A * .145, f"{self.sel + 1} de {total}", .018, SUAVE, anchor="e")
-        texto(L / 2, A * .85, self.jogos[self.sel]["nome"], .04, negrito=True)
-        if self.legendas:
-            rotulo_fps = "60 Hz" if self.fps == 60 else "Ilimitado"
-            texto(L * .94, A * .178, f"FPS: {rotulo_fps}", .015, SUAVE, anchor="e",
-                  tags=("conteudo", "btn_fps"))
-            self.id_legenda = texto(
-                L / 2, A * (.955 + .08 * self.deslocamento),
-                "A jogar  ·  B voltar  ·  X ocultar  ·  Y tema  ·  Start/O opções\n"
-                "Ins adicionar · F2 nome · C capa · F fundo · F3 sem fundo · "
-                "Del remover · Ctrl+Q sair", .015, SUAVE)
-
+        texto(L / 2, A * .815, self.jogos[self.sel]["nome"], .04, negrito=True)
         self.agendar_precarregamento(L, A, w, h, grande)
 
     def ocultar_mouse(self):
         if self.sumir_mouse:
             self.root.after_cancel(self.sumir_mouse)
             self.sumir_mouse = None
-        self.tela.configure(cursor="none")
+        if self.tela:
+            self.tela.configure(cursor="none")
         self.posicao_mouse = self.root.winfo_pointerxy()
 
     def mouse_moveu(self, evento):
@@ -972,11 +1490,11 @@ class Launcher:
         self.ultima_atividade = time.monotonic()
         if self.sumir_mouse:
             self.root.after_cancel(self.sumir_mouse)
-        self.tela.configure(cursor="")
+        if self.tela:
+            self.tela.configure(cursor="")
         self.sumir_mouse = self.root.after(3000, self.ocultar_mouse)
 
     def guardar_janela(self):
-        """Lembra o que estava na tela antes de o menu aparecer."""
         pid = janela_da_frente()[0]
         if pid == os.getpid():
             return
@@ -994,6 +1512,7 @@ class Launcher:
         agora = time.monotonic()
         self.ultima_atividade = agora
         self.mostrado_em = agora
+        self.som.preaquecer()
         self.verificar_arquivos()
         self.precisao_do_relogio(True)
         self.ocultar_mouse()
@@ -1011,7 +1530,6 @@ class Launcher:
         restaurar_janela(int(self.root.wm_frame(), 16))
 
     def checar_foco(self, agora):
-        """Esconde o menu quando outro programa passa para a frente."""
         if agora - self.mostrado_em < 0.6:
             return
         if agora < self.proxima_checagem_foco:
@@ -1028,9 +1546,17 @@ class Launcher:
         else:
             self.fora_desde = None
 
-    def esconder(self):
+    def _dormir_som_se_oculto(self):
+        if not self.visivel:
+            self.som.dormir()
+
+    def esconder(self, manter_som=False):
         self.visivel = False
         self.precisao_do_relogio(False)
+        if manter_som:
+            self.root.after(800, self._dormir_som_se_oculto)
+        else:
+            self.som.dormir()
         self.confirmando = False
         self.menu_fps = False
         if self.rolando:
@@ -1050,10 +1576,8 @@ class Launcher:
         self.liberar_memoria()
 
     def liberar_memoria(self):
-        """Menu fechado não precisa de imagens: são recarregadas ao abrir."""
-        with self.pil_lock:
-            self.pil_fila.clear()
-        if not self.encerrando:
+        """Menu fechado não precisa de imagens: libera tudo e compacta RAM."""
+        if not self.encerrando and self.tela:
             try:
                 self.tela.delete("all")
             except tk.TclError:
@@ -1067,6 +1591,7 @@ class Launcher:
             _MASCARAS.clear()
         _LUTS_FUNDO.clear()
         gc.collect()
+        liberar_memoria_windows()
 
     # ---------- ações ----------
     def mover(self, passo):
@@ -1076,6 +1601,7 @@ class Launcher:
             return
         if self.menu_fps:
             self.opcao_fps = 1 - self.opcao_fps
+            self.som.tocar("mover")
             self.desenhar()
             return
         if self.jogos and not self.confirmando:
@@ -1083,10 +1609,12 @@ class Launcher:
             novo_sel = (self.sel + passo) % len(self.jogos)
             if novo_sel == antes:
                 return
+            self.som.tocar("mover")
             deu_a_volta = novo_sel != antes + passo
             anteriores = dict(self.posicoes_cartas)
             self.sel = novo_sel
-            L, A = self.tela.winfo_width(), self.tela.winfo_height()
+            L = self.tela.winfo_width() if self.tela else 0
+            A = self.tela.winfo_height() if self.tela else 0
             self.deslocamentos_cartas = {}
             self.max_dx = 0.0
             if L > 0 and A >= 100 and not deu_a_volta:
@@ -1127,18 +1655,21 @@ class Launcher:
             if self.painel["tipo"] == "teclado":
                 self.teclar()
             else:
+                self.som.tocar("confirmar")
                 self.painel["itens"][self.painel["sel"]][1]()
             return
         if self.menu_fps:
             self.definir_fps(60 if self.opcao_fps == 0 else 0)
             return
         if self.confirmando:
+            self.som.tocar("voltar")
             self.fechar_jogo()
         else:
             self.abrir()
 
     def voltar(self):
         self.ultima_atividade = time.monotonic()
+        self.som.tocar("voltar")
         if self.painel:
             self.painel["voltar"]()
             return
@@ -1157,27 +1688,30 @@ class Launcher:
         jogo = self.jogos[self.sel]
         if not os.path.isfile(jogo["caminho"]):
             self.sumidos.add(jogo["caminho"])
+            self.som.tocar("aviso")
             self.localizar()
             return
         procs = self.processos_do_jogo()
         if procs:
-            if jogo["caminho"] == self.jogo["caminho"]:
-                self.esconder()
+            if self.jogo and jogo["caminho"] == self.jogo["caminho"]:
+                self.som.tocar("abrir_jogo")
+                self.esconder(manter_som=True)
                 hwnd = janela_dos_processos({p.pid for p in procs})
                 if hwnd:
                     restaurar_janela(hwnd)
             else:
+                self.som.tocar("aviso")
                 self.pedir_fechamento(incluir_janela=False)
             return
         caminho = jogo["caminho"]
+        self.som.tocar("abrir_jogo")
         permitir_foco_externo()
-        self.esconder()
+        self.esconder(manter_som=True)
         try:
             pygame.event.pump()
             self.root.update_idletasks()
         except Exception:
             pass
-        time.sleep(0.08)  # aguarda a janela sem bordas fechar antes do jogo iniciar DirectX
         inicio = time.time()
         try:
             iniciar_programa(caminho)
@@ -1209,23 +1743,34 @@ class Launcher:
         self.painel = None
         self.desenhar()
 
+    def confirmar_encerrar_launcher(self):
+        self.som.tocar("aviso")
+        self.abrir_painel(
+            "Encerrar o launcher?",
+            [("Sim, encerrar", self.encerrar), ("Não, voltar", self.fechar_painel)],
+            aviso="O programa será fechado completamente",
+        )
+
     def menu_opcoes(self):
         if self.confirmando or self.menu_fps:
             return
         if self.painel:
+            self.som.tocar("voltar")
             self.fechar_painel()
             return
+        self.som.tocar("confirmar")
         itens = []
         if self.jogos:
-            itens = [("Renomear", self.teclado), ("Trocar capa", lambda: self.trocar_imagem("capa")),
-                     ("Trocar fundo", lambda: self.trocar_imagem("fundo"))]
+            itens = [("Renomear", self.teclado),
+                     ("Trocar capa", lambda: self.trocar_imagem("capa")),
+                     ("Fundo deste jogo", lambda: self.trocar_imagem("fundo"))]
             if self.jogos[self.sel].get("fundo"):
-                itens.append(("Tirar fundo", self.tirar_fundo))
+                itens.append(("Remover fundo deste jogo", self.tirar_fundo))
             itens += [("Localizar arquivo do jogo", self.localizar),
                       ("Remover da lista", self.perguntar_remocao)]
         itens.append(("Adicionar jogo", self.adicionar_pelo_menu))
-        itens.append(("Taxa de quadros", lambda: (self.fechar_painel(), self.abrir_menu_fps())))
-        itens.append(("Fechar", self.fechar_painel))
+        itens.append(("Encerrar launcher", self.confirmar_encerrar_launcher))
+        itens.append(("Fechar menu", self.fechar_painel))
         self.abrir_painel(self.jogos[self.sel]["nome"] if self.jogos else "Opções", itens)
 
     def escolher_arquivo(self, titulo, extensoes, escolhido, pasta, multiplo=False):
@@ -1391,8 +1936,10 @@ class Launcher:
         tecla = TECLAS[p["linha"]][p["coluna"]]
         if tecla == "OK":
             if p["texto"].strip():
+                self.som.tocar("confirmar")
                 p["ok"](p["texto"].strip())
             return
+        self.som.tocar("mover")
         if tecla == "Maiúsc.":
             p["maiusculas"] = not p["maiusculas"]
         elif tecla == "Apagar":
@@ -1404,6 +1951,7 @@ class Launcher:
 
     def mover_painel(self, dx, dy):
         p = self.painel
+        self.som.tocar("mover")
         if p["tipo"] == "lista":
             p["sel"] = (p["sel"] + (dy or dx * 8)) % len(p["itens"])
         else:
@@ -1452,7 +2000,6 @@ class Launcher:
 
     # ---------- fechar o jogo ----------
     def processos_do_jogo(self):
-        """Processos abertos depois que o jogo foi iniciado e que pertencem a ele."""
         if not self.jogo:
             return []
         caminho = os.path.normcase(self.jogo["caminho"])
@@ -1482,7 +2029,6 @@ class Launcher:
         return [novos[pid] for pid in achados]
 
     def processo_da_frente(self):
-        """O programa em primeiro plano, mesmo que não tenha sido aberto pelo menu."""
         pid, titulo = janela_da_frente()
         if not pid or pid == os.getpid():
             return None, ""
@@ -1505,7 +2051,6 @@ class Launcher:
             return False
 
     def jogos_em_execucao(self):
-        """Jogos da lista que estão rodando, mesmo que abertos fora do menu."""
         cadastrados = {os.path.normcase(j["caminho"]): j["nome"] for j in self.biblioteca}
         achados = {}
         for p in psutil.process_iter(["exe"]):
@@ -1515,7 +2060,6 @@ class Launcher:
         return achados
 
     def completar_alvos(self, alvos):
-        """Inclui filhos e outros processos da mesma pasta (inicializadores do jogo)."""
         windows = pasta_windows()
         pastas = set()
         for p in alvos.values():
@@ -1627,6 +2171,7 @@ class Launcher:
         if (self.jogos and not self.confirmando and not self.menu_fps
                 and self.jogos[self.sel].pop("fundo", None)):
             salvar(self.biblioteca)
+            self.limpar_cache()
             self.desenhar()
 
     def renomear(self):
@@ -1673,7 +2218,7 @@ class Launcher:
             self.filtrar()
         self.mostrar()
 
-    # ---------- controle ----------
+    # ---------- controle (Bluetooth, Dongle & Cabo com prioridade para P1) ----------
     def ler_botoes(self, c, apenas_atalho=False):
         """Botões apertados em UM controle. Em segundo plano lê só Home/COMBO para poupar energia."""
         apertados = set()
@@ -1697,6 +2242,7 @@ class Launcher:
                             ("y", pygame.CONTROLLER_BUTTON_Y),
                             ("x", pygame.CONTROLLER_BUTTON_X),
                             ("start", pygame.CONTROLLER_BUTTON_START),
+                            ("back", pygame.CONTROLLER_BUTTON_BACK),
                             ("esq", pygame.CONTROLLER_BUTTON_DPAD_LEFT),
                             ("dir", pygame.CONTROLLER_BUTTON_DPAD_RIGHT),
                             ("cima", pygame.CONTROLLER_BUTTON_DPAD_UP),
@@ -1715,30 +2261,63 @@ class Launcher:
             apertados.add("dir")
         return apertados
 
-    def atualizar_controles(self, agora):
-        if agora < self.proxima_checagem_controles:
+    def atualizar_controles(self, agora, forcar=False):
+        if not forcar and agora < self.proxima_checagem_controles:
             return
         self.proxima_checagem_controles = agora + 0.25
         total = pygame.joystick.get_count()
         validos = tuple(i for i in range(total) if controller.is_controller(i))
         estado_atual = (total, validos)
-        if estado_atual == self.estado_controles:
+        if not forcar and estado_atual == self.estado_controles:
             return
-        tinha = len(self.controles)
-        for p in self.controles:
+
+        self.estado_controles = estado_atual
+        tinha_controles = len(self.ordem_conexao)
+        dono_anterior = self.ordem_conexao[0] if self.ordem_conexao else None
+
+        ativos_ids = set()
+        for i in validos:
             try:
-                p.quit()
+                joy = pygame.joystick.Joystick(i)
+                iid = joy.get_instance_id()
+                ativos_ids.add(iid)
+                if iid not in self.controles_por_id:
+                    c = controller.Controller(i)
+                    nome = (c.name or joy.get_name() or f"Controle {len(self.ordem_conexao) + 1}").strip()
+                    self.controles_por_id[iid] = {"ctrl": c, "joy": joy, "nome": nome}
+                    self.ordem_conexao.append(iid)
+                    self.antes[iid] = self.ler_botoes(c, apenas_atalho=not self.visivel)
             except Exception:
                 pass
-        self.estado_controles = estado_atual
-        self.controles = [controller.Controller(i) for i in validos]
-        self.antes = {i: self.ler_botoes(c, apenas_atalho=not self.visivel)
-                      for i, c in enumerate(self.controles)}
-        self.dono = 0 if self.controles else None
-        if tinha == 0 and self.controles:
+
+        for iid in list(self.ordem_conexao):
+            if iid not in ativos_ids:
+                info = self.controles_por_id.pop(iid, None)
+                self.antes.pop(iid, None)
+                self.ordem_conexao.remove(iid)
+                if info:
+                    try:
+                        info["ctrl"].quit()
+                    except Exception:
+                        pass
+
+        self.controles = [self.controles_por_id[iid]["ctrl"] for iid in self.ordem_conexao]
+        self.dono = self.ordem_conexao[0] if self.ordem_conexao else None
+
+        agora_qtd = len(self.ordem_conexao)
+        if tinha_controles == 0 and agora_qtd > 0:
             self.mostrar()
-        elif total == 0:
+        elif agora_qtd == 0 and tinha_controles > 0:
             self.esconder()
+        elif agora_qtd != tinha_controles and self.visivel:
+            if agora_qtd > tinha_controles:
+                self.som.tocar("aba")
+                self.notificar(f"Controle P{agora_qtd} conectado · P1 mantém prioridade")
+            elif self.dono != dono_anterior and self.dono is not None:
+                self.som.tocar("aviso")
+                self.notificar("P1 desconectado · Controle 2 assumiu (P1)")
+            else:
+                self.desenhar()
 
     def comandos(self, botoes, novos, agora):
         self.ultima_atividade = agora
@@ -1755,9 +2334,12 @@ class Launcher:
             self.voltar()
         elif "start" in novos:
             self.menu_opcoes()
+        elif "back" in novos and not self.painel and not self.confirmando:
+            self.confirmar_encerrar_launcher()
         elif "x" in novos:
             if self.painel and self.painel["tipo"] == "teclado":
                 self.painel["texto"] = self.painel["texto"][:-1]
+                self.som.tocar("mover")
                 self.desenhar()
             else:
                 self.alternar_legendas()
@@ -1767,9 +2349,18 @@ class Launcher:
             self.trocar_aba(-1)
         elif "r1" in novos:
             self.trocar_aba(1)
+        elif "l2" in novos and not self.painel and not self.confirmando:
+            self.mover(-5)
+        elif "r2" in novos and not self.painel and not self.confirmando:
+            self.mover(5)
 
     def processar_eventos(self):
+        houve_mudanca_ctrl = False
+        for _ in pygame.event.get([pygame.JOYDEVICEADDED, pygame.JOYDEVICEREMOVED]):
+            houve_mudanca_ctrl = True
         pygame.event.pump()
+        if houve_mudanca_ctrl:
+            self.atualizar_controles(time.monotonic(), forcar=True)
 
     def quadro(self):
         pass
@@ -1779,12 +2370,13 @@ class Launcher:
 
     def _intervalo_ciclo(self, inicio_ciclo):
         if not self.visivel:
-            return 250 if not self.controles else 50
+            return 350 if not self.ordem_conexao else 65
         if self.esta_animando() or (time.monotonic() - self.ultima_atividade < 0.4):
             return 1
         return 50
 
     def avisar(self, titulo, mensagem):
+        self.som.tocar("aviso")
         self.abrir_painel(titulo, [("OK", self.fechar_painel)], aviso=mensagem)
 
     def filtrar(self, manter=None):
@@ -1809,10 +2401,17 @@ class Launcher:
                 self.mostrar()
             if self.dialogo_aberto:
                 return
+
             apenas_atalho = not self.visivel
-            estado = {i: self.ler_botoes(c, apenas_atalho=apenas_atalho)
-                      for i, c in enumerate(self.controles)}
-            novos_de = {i: b - self.antes.get(i, set()) for i, b in estado.items()}
+            estado = {}
+            novos_de = {}
+            for iid in self.ordem_conexao:
+                info = self.controles_por_id.get(iid)
+                if not info:
+                    continue
+                b = self.ler_botoes(info["ctrl"], apenas_atalho=apenas_atalho)
+                estado[iid] = b
+                novos_de[iid] = b - self.antes.get(iid, set())
             self.antes = estado
 
             if self.visivel:
@@ -1824,7 +2423,7 @@ class Launcher:
                         self.tela.itemconfigure(self.id_relogio, text=minuto)
 
             if not self.visivel and agora >= self.proxima_checagem_frente:
-                self.proxima_checagem_frente = agora + 0.6
+                self.proxima_checagem_frente = agora + (0.6 if self.jogo else 1.2)
                 atual_frente = janela_da_frente()
                 if atual_frente != self.ultimo_pid_titulo_frente:
                     self.ultimo_pid_titulo_frente = atual_frente
@@ -1833,18 +2432,18 @@ class Launcher:
                         self.ultimo_na_frente = frente
                         self.ultima_janela = identificador_da_frente()
 
-            abriu = next((i for i, b in estado.items()
-                          if "home" in novos_de[i] or (COMBO <= b and novos_de[i] & COMBO)), None)
+            abriu = next((iid for iid in self.ordem_conexao
+                          if iid in estado and ("home" in novos_de[iid]
+                                                or (COMBO <= estado[iid] and novos_de[iid] & COMBO))), None)
             if abriu is not None:
                 if not self.confirmando and not self.tem_grab():
-                    self.dono = abriu
+                    self.dono = self.ordem_conexao[0] if self.ordem_conexao else abriu
                     self.pedir_fechamento(incluir_janela=not self.visivel)
             elif (self.visivel and not self.tem_grab()
                   and self.fora_desde is None):
-                dono = self.dono
-                if dono not in estado:
-                    dono = self.dono = next((i for i, n in novos_de.items() if n), None)
-                if dono is not None:
+                dono = self.ordem_conexao[0] if self.ordem_conexao else None
+                self.dono = dono
+                if dono is not None and dono in estado:
                     self.comandos(estado[dono], novos_de[dono], agora)
         except pygame.error:
             self.estado_controles = None
@@ -1863,11 +2462,12 @@ class Launcher:
                     pass
         finally:
             if not self.encerrando:
-                try:
-                    self.quadro()
-                except Exception as erro:
-                    registrar(f"Erro ao desenhar: {erro!r}")
-                    self.esconder()
+                if self.visivel:
+                    try:
+                        self.quadro()
+                    except Exception as erro:
+                        registrar(f"Erro ao desenhar: {erro!r}")
+                        self.esconder()
                 intervalo = self._intervalo_ciclo(inicio_ciclo)
                 try:
                     self.root.after(intervalo, self.ciclo)
@@ -1882,11 +2482,11 @@ class Launcher:
 
 
 class LauncherGPU(Launcher):
-    """Mesma lógica do Launcher; a tela é desenhada pela placa de vídeo (pygame)."""
+    """Interface acelerada por placa de vídeo (pygame._sdl2) com estética de console."""
     TITULO = "Meus Jogos - Launcher"
 
     def __init__(self):
-        super().__init__()
+        super().__init__(usar_canvas_tk=False)
         pygame.font.init()
         self.janela = self.tela_gpu = None
         self.texturas = collections.OrderedDict()
@@ -1922,11 +2522,13 @@ class LauncherGPU(Launcher):
             return True
         if self._aguardando_texturas:
             return True
+        if self.toast_texto and time.perf_counter() < self.toast_ate:
+            return True
         return any(0.002 < z < 0.998 for z in self.zoom.values())
 
     def _intervalo_ciclo(self, inicio_ciclo):
         if not self.visivel:
-            return 250 if not self.controles else 50
+            return 350 if not self.ordem_conexao else 65
         if self._sujo or self.esta_animando():
             return self.espera_quadro(inicio_ciclo)
         return 50
@@ -1940,6 +2542,7 @@ class LauncherGPU(Launcher):
         agora = time.monotonic()
         self.ultima_atividade = agora
         self.mostrado_em = agora
+        self.som.preaquecer()
         if self.janela is None:
             largura, altura = pygame.display.get_desktop_sizes()[0]
             self.janela = pygame.Window(self.TITULO, (largura, altura),
@@ -1956,11 +2559,10 @@ class LauncherGPU(Launcher):
         self.verificar_arquivos()
         pygame.mouse.set_visible(False)
         self.trazer_para_frente()
-        # agenda carregamento assíncrono em segundo plano para não travar a abertura
         w, h = self.tamanho_capa()
         e = self.escala / 100
         grande = (int(w * 1.18 * e), int(h * 1.18 * e))
-        self.agendar_precarregamento(self.L, self.A, int(w * e), int(h * e), grande)
+        self.agendar_precarregamento(self.L, self.A, grande[0], grande[1], grande)
 
     def trazer_para_frente(self):
         try:
@@ -1971,24 +2573,26 @@ class LauncherGPU(Launcher):
         except (AttributeError, OSError, pygame.error):
             pass
 
-    def esconder(self):
+    def esconder(self, manter_som=False):
         self.visivel = False
         self.precisao_do_relogio(False)
+        if manter_som:
+            self.root.after(800, self._dormir_som_se_oculto)
+        else:
+            self.som.dormir()
         if self._timer_fundo:
             self.root.after_cancel(self._timer_fundo)
             self._timer_fundo = None
-        self.dono = None
         self.confirmando = False
         self.menu_fps = False
         self.painel = None
         self._aguardando_texturas = False
         self.zoom.clear()
         self.fundo_atual = self.fundo_anterior = None
-        with self.pil_lock:
-            self.pil_fila.clear()
-            self.pil_cache.clear()
+        self.limpar_cache()
         self.texturas.clear()
         self.pixels_texturas = 0
+        self.fontes.clear()
         self.tela_gpu = None
         if self.janela is not None:
             self.janela.destroy()
@@ -1998,6 +2602,7 @@ class LauncherGPU(Launcher):
             _MASCARAS.clear()
         _LUTS_FUNDO.clear()
         gc.collect()
+        liberar_memoria_windows()
 
     def desenhar(self):
         self.marcar_sujo()
@@ -2007,10 +2612,13 @@ class LauncherGPU(Launcher):
         self.pixels_texturas = 0
         with self.pil_lock:
             self.pil_cache.clear()
+            self.pil_fila.clear()
+            self.pil_em_andamento.clear()
         self.fundo_atual = self.fundo_anterior = None
         self._sujo = True
 
     def avisar(self, titulo, mensagem):
+        self.som.tocar("aviso")
         self.abrir_painel(titulo, [("OK", self.fechar_painel)], aviso=mensagem)
 
     # ---------- categorias e favoritos ----------
@@ -2031,6 +2639,11 @@ class LauncherGPU(Launcher):
         self.camera = float(posicao)
         self.zoom = {}
         self.marcar_sujo()
+        if self.visivel and hasattr(self, "L"):
+            w, h = self.tamanho_capa()
+            e = self.escala / 100
+            grande = (int(w * 1.18 * e), int(h * 1.18 * e))
+            self.agendar_precarregamento(self.L, self.A, grande[0], grande[1], grande)
 
     def trocar_aba(self, passo):
         if self.painel or self.confirmando:
@@ -2038,6 +2651,7 @@ class LauncherGPU(Launcher):
         abas = self.abas()
         self.aba = abas[(abas.index(self.aba) + passo) % len(abas)]
         self.sel = 0
+        self.som.tocar("aba")
         self.filtrar()
 
     def alternar_favorito(self):
@@ -2049,6 +2663,7 @@ class LauncherGPU(Launcher):
         salvar(self.biblioteca)
         self.filtrar(jogo)
         self.painel = None
+        self.notificar("Adicionado aos favoritos" if jogo["favorito"] else "Removido dos favoritos")
         self.marcar_sujo()
 
     def mover_para(self):
@@ -2171,6 +2786,65 @@ class LauncherGPU(Launcher):
                  for k, r in ORDENS.items()]
         self.abrir_painel("Ordenar biblioteca", itens, aviso="Favoritos continuam primeiro")
 
+    # ---------- Personalização do Menu (Fundo Estático / Ondas / Tema / Sons) ----------
+    def menu_personalizacao(self):
+        def escolher_fundo_global():
+            inicial = os.path.join(os.path.expanduser("~"), "Downloads")
+
+            def aplicar_fundo(caminho):
+                try:
+                    self.fundo_padrao = guardar_capa(caminho)
+                    self.salvar_config()
+                except OSError as erro:
+                    self.abrir_painel("Não consegui salvar a imagem", [("OK", self.fechar_painel)],
+                                      aviso=str(erro))
+                    return
+                self.limpar_cache()
+                self.menu_personalizacao()
+
+            self.escolher_arquivo("Escolha a imagem de fundo padrão", IMAGENS, aplicar_fundo, inicial)
+
+        def restaurar_ondas_padrao():
+            self.fundo_padrao = ""
+            self.salvar_config()
+            self.limpar_cache()
+            self.menu_personalizacao()
+
+        rotulo_estilo = ESTILOS_CONSOLE[self.estilo_console]
+        rotulo_tema = "Escuro" if self.tema == "escuro" else "Claro"
+        rotulo_sons = "Ativados" if self.sons_ativos else "Desativados"
+
+        itens = [
+            (f"Estilo das ondas: {rotulo_estilo}", self.escolher_estilo_console),
+            ("Escolher imagem de fundo padrão", escolher_fundo_global),
+        ]
+        if self.fundo_padrao:
+            itens.append(("Restaurar ondas padrão", restaurar_ondas_padrao))
+        itens += [
+            (f"Tema: {rotulo_tema}", lambda: (self.trocar_tema(forcar=True), self.menu_personalizacao())),
+            (f"Sons do menu: {rotulo_sons}", lambda: (self.alternar_sons(), self.menu_personalizacao())),
+            (f"Tamanho do menu: {self.escala}%", self.escolher_tamanho),
+            ("Voltar", self.menu_opcoes),
+        ]
+        self.abrir_painel("Personalização", itens, voltar=self.menu_opcoes,
+                          aviso="Fundo padrão usado nos jogos sem imagem própria")
+
+    def escolher_estilo_console(self):
+        def aplicar(codigo):
+            self.estilo_console = codigo
+            self.fundo_padrao = ""
+            self.salvar_config()
+            self.limpar_cache()
+            self.menu_personalizacao()
+
+        itens = [
+            (nome + ("  (atual)" if cod == self.estilo_console and not self.fundo_padrao else ""),
+             lambda cod=cod: aplicar(cod))
+            for cod, nome in ESTILOS_CONSOLE.items()
+        ]
+        itens.append(("Voltar", self.menu_personalizacao))
+        self.abrir_painel("Estilo das ondas de fundo", itens, voltar=self.menu_personalizacao)
+
     # ---------- tamanho do menu ----------
     def escolher_tamanho(self):
         def aplicar(valor):
@@ -2181,8 +2855,8 @@ class LauncherGPU(Launcher):
 
         itens = [(f"{v}%" + ("  (atual)" if v == self.escala else ""), lambda v=v: aplicar(v))
                  for v in TAMANHOS]
-        itens.append(("Concluir", self.fechar_painel))
-        self.abrir_painel("Tamanho do menu", itens, voltar=self.fechar_painel)
+        itens.append(("Voltar", self.menu_personalizacao))
+        self.abrir_painel("Tamanho do menu", itens, voltar=self.menu_personalizacao)
         self.painel["sel"] = TAMANHOS.index(self.escala)
 
     def ajustar(self, rect):
@@ -2199,8 +2873,8 @@ class LauncherGPU(Launcher):
             return
         w, h = self.tamanho_capa()
         e = self.escala / 100
-        self.agendar_precarregamento(self.L, self.A, int(w * e), int(h * e),
-                                     (int(w * 1.18 * e), int(h * 1.18 * e)),
+        grande = (int(w * 1.18 * e), int(h * 1.18 * e))
+        self.agendar_precarregamento(self.L, self.A, grande[0], grande[1], grande,
                                      incluir_fundos=True)
         self._sujo = True
 
@@ -2210,67 +2884,93 @@ class LauncherGPU(Launcher):
             self.mover_painel(passo, 0)
         elif self.jogos and not self.confirmando:
             novo = (self.sel + passo) % len(self.jogos)
-            if novo != self.sel + passo:
+            if novo == self.sel:
+                return
+            self.som.tocar("mover")
+            if abs(passo) > 1 or novo != self.sel + passo:
                 self.camera = float(novo)
             self.sel = novo
-            w, h = self.tamanho_capa()
-            e = self.escala / 100
-            # Durante a navegação rápida, prioriza apenas as capas para evitar engasgos
-            self.agendar_precarregamento(self.L, self.A, int(w * e), int(h * e),
-                                         (int(w * 1.18 * e), int(h * 1.18 * e)),
-                                         incluir_fundos=False)
             if self._timer_fundo:
                 self.root.after_cancel(self._timer_fundo)
-            self._timer_fundo = self.root.after(120, self._agendar_fundo_pos_rolagem)
+            self._timer_fundo = self.root.after(90, self._agendar_fundo_pos_rolagem)
 
     def menu_opcoes(self):
-        super().menu_opcoes()
-        if self.painel:
-            extras = []
-            if self.jogos:
-                favorito = self.jogos[self.sel].get("favorito")
-                extras = [("Tirar dos favoritos" if favorito else "Favoritar",
-                           self.alternar_favorito),
-                          ("Mover para categoria", self.mover_para)]
-            extras.append(("Nova categoria", self.nova_categoria))
-            if self.categorias:
-                extras.append(("Gerenciar categorias", self.gerenciar_categorias))
-            extras.append((f"Ordenar: {ORDENS[self.ordem]}", self.escolher_ordem))
-            self.painel["itens"][:0] = extras
-            self.painel["itens"] = [i for i in self.painel["itens"] if i[0] != "Taxa de quadros"]
-            fim = len(self.painel["itens"]) - 1
-            self.painel["itens"].insert(fim, (
-                f"Tamanho do menu: {self.escala}%", self.escolher_tamanho))
-            self.painel["itens"].insert(fim + 1, (
-                "Seletor de arquivos: " + ("Windows" if self.seletor == "windows" else "Menu"),
-                self.escolher_seletor))
-            self.marcar_sujo()
+        if self.confirmando or self.menu_fps:
+            return
+        if self.painel and self.painel.get("titulo") == "Opções":
+            self.som.tocar("voltar")
+            self.fechar_painel()
+            return
+        self.som.tocar("confirmar")
+        itens = []
+        if self.jogos:
+            favorito = self.jogos[self.sel].get("favorito")
+            itens += [
+                ("Tirar dos favoritos" if favorito else "Favoritar", self.alternar_favorito),
+                ("Mover para categoria", self.mover_para),
+                ("Renomear", self.teclado),
+                ("Trocar capa", lambda: self.trocar_imagem("capa")),
+                ("Fundo deste jogo", lambda: self.trocar_imagem("fundo")),
+            ]
+            if self.jogos[self.sel].get("fundo"):
+                itens.append(("Remover fundo deste jogo", self.tirar_fundo))
+            itens += [
+                ("Localizar arquivo do jogo", self.localizar),
+                ("Remover da lista", self.perguntar_remocao),
+            ]
+        itens += [
+            ("Personalização (Fundo, Tema, Sons)", self.menu_personalizacao),
+            ("Adicionar jogo", self.adicionar_pelo_menu),
+            ("Nova categoria", self.nova_categoria),
+        ]
+        if self.categorias:
+            itens.append(("Gerenciar categorias", self.gerenciar_categorias))
+        itens += [
+            (f"Ordenar: {ORDENS[self.ordem]}", self.escolher_ordem),
+            ("Seletor de arquivos: " + ("Windows" if self.seletor == "windows" else "Menu"),
+             self.escolher_seletor),
+            ("Encerrar launcher", self.confirmar_encerrar_launcher),
+            ("Fechar menu", self.fechar_painel),
+        ]
+        self.abrir_painel("Opções", itens,
+                          aviso=self.jogos[self.sel]["nome"] if self.jogos else "")
 
     def alternar_legendas(self):
         if not self.painel:
             self.legendas = not self.legendas
             self.subida = 1.0
+            self.som.tocar("aba")
             self.salvar_config()
             self.marcar_sujo()
 
-    def trocar_tema(self):
-        if not self.painel:
+    def trocar_tema(self, forcar=False):
+        if not self.painel or forcar:
             self.tema = "escuro" if self.tema == "claro" else "claro"
+            self.som.tocar("aba")
             self.salvar_config()
             self.limpar_cache()
+            self.marcar_sujo()
 
     # ---------- teclado e mouse ----------
     def processar_eventos(self):
         if not self.visivel:
+            houve_ctrl = False
+            for _ in pygame.event.get([pygame.JOYDEVICEADDED, pygame.JOYDEVICEREMOVED]):
+                houve_ctrl = True
             pygame.event.pump()
+            if houve_ctrl:
+                self.atualizar_controles(time.monotonic(), forcar=True)
             return
         if self.mouse_ate and time.perf_counter() > self.mouse_ate:
             self.mouse_ate = 0.0
             pygame.mouse.set_visible(False)
+        houve_ctrl = False
         for e in pygame.event.get():
             if self.encerrando:
                 return
-            if e.type == pygame.WINDOWCLOSE:
+            if e.type in (pygame.JOYDEVICEADDED, pygame.JOYDEVICEREMOVED):
+                houve_ctrl = True
+            elif e.type == pygame.WINDOWCLOSE:
                 self.esconder()
             elif e.type == pygame.MOUSEMOTION and (e.rel[0] or e.rel[1]):
                 self.ultima_atividade = time.monotonic()
@@ -2282,6 +2982,8 @@ class LauncherGPU(Launcher):
             elif e.type == pygame.KEYDOWN:
                 self.marcar_sujo()
                 self.tecla(e)
+        if houve_ctrl:
+            self.atualizar_controles(time.monotonic(), forcar=True)
 
     def digitando(self):
         return bool(self.painel) and self.painel["tipo"] == "teclado"
@@ -2313,6 +3015,11 @@ class LauncherGPU(Launcher):
             self.alternar_favorito()
         elif k == pygame.K_o:
             self.menu_opcoes()
+        elif k == pygame.K_p:
+            self.som.tocar("confirmar")
+            self.menu_personalizacao()
+        elif k == pygame.K_s:
+            self.alternar_sons()
         elif k == pygame.K_t:
             self.trocar_tema()
         elif k == pygame.K_h:
@@ -2340,12 +3047,15 @@ class LauncherGPU(Launcher):
         t = None
         if imagem is not None:
             if not isinstance(imagem, pygame.Surface):
-                imagem = pygame.image.frombytes(imagem.tobytes(), imagem.size, "RGBA")
+                modo = imagem.mode if imagem.mode in ("RGB", "RGBA") else "RGBA"
+                if modo != imagem.mode:
+                    imagem = imagem.convert(modo)
+                imagem = pygame.image.frombytes(imagem.tobytes(), imagem.size, modo)
             t = Texture.from_surface(self.tela_gpu, imagem)
             t.blend_mode = 1
             self.pixels_texturas += t.width * t.height
         self.texturas[chave] = t
-        while (self.pixels_texturas > 10_000_000 and len(self.texturas) > 24) or len(self.texturas) > 200:
+        while (self.pixels_texturas > 18_000_000 and len(self.texturas) > 32) or len(self.texturas) > 260:
             _, velha = self.texturas.popitem(last=False)
             if velha:
                 self.pixels_texturas -= velha.width * velha.height
@@ -2362,7 +3072,7 @@ class LauncherGPU(Launcher):
         _, cartao, _, cor, _ = TEMAS[self.tema]
         img = arredondar(Image.new("RGB", (gw, gh), cartao), gw // 16)
         sup = pygame.image.frombytes(img.tobytes(), img.size, "RGBA")
-        txt = self.fonte(.026, True).render(nome[:24], True, pygame.Color(cor))
+        txt = self.fonte(.025, True).render(nome[:24], True, pygame.Color(cor))
         sup.blit(txt, txt.get_rect(center=(gw // 2, gh // 2)))
         return sup
 
@@ -2389,33 +3099,58 @@ class LauncherGPU(Launcher):
             return self.textura(
                 chave_tex, lambda: pil_img if pil_img is not None else self._cartao_placeholder(jogo["nome"], gw, gh))
 
-        # Nunca bloqueia o quadro com leitura/redimensionamento síncrono: delega ao worker
         self._aguardando_texturas = True
         self._enfileirar_pil((chave_pil, "capa", caminho, gw, gh), urgente=True)
         return self.textura(("placeholder", jogo["nome"], self.tema),
                             lambda: self._cartao_placeholder(jogo["nome"], gw, gh))
 
+    def fundo_console_padrao_gpu(self):
+        """Retorna fundo estático padrão (imagem personalizada global ou ondas do console)."""
+        if self.fundo_padrao:
+            caminho_fp = caminho_da_capa(self.fundo_padrao)
+            if os.path.isfile(caminho_fp):
+                chave_tex = ("fundo_global", self.fundo_padrao, self.tema)
+                if chave_tex in self.texturas:
+                    self.texturas.move_to_end(chave_tex)
+                    return self.texturas[chave_tex]
+                chave_pil = ("fundo", caminho_fp, self.L, self.A, self.tema)
+                with self.pil_lock:
+                    tem_pil = chave_pil in self.pil_cache
+                    pil_img = self.pil_cache.pop(chave_pil, None)
+                if tem_pil and pil_img is not None:
+                    return self.textura(chave_tex, lambda: pil_img)
+                self._aguardando_texturas = True
+                self._enfileirar_pil((chave_pil, "fundo", caminho_fp, self.L, self.A, self.tema), urgente=True)
+
+        chave_est = ("console_estatico", self.tema, self.estilo_console)
+        return self.textura(
+            chave_est,
+            lambda: gerar_fundo_console_estatico(self.tema, self.estilo_console),
+        )
+
     def fundo_gpu(self, jogo):
-        arte = jogo.get("fundo")
+        arte = jogo.get("fundo") if jogo else None
         if not arte:
-            return None
+            return self.fundo_console_padrao_gpu(), bool(self.fundo_padrao)
+
+        caminho = caminho_da_capa(arte)
         chave_tex = ("fundo", arte, self.tema)
         if chave_tex in self.texturas:
             self.texturas.move_to_end(chave_tex)
-            return self.texturas[chave_tex]
+            return self.texturas[chave_tex], True
 
-        caminho = caminho_da_capa(arte)
         chave_pil = ("fundo", caminho, self.L, self.A, self.tema)
         with self.pil_lock:
             tem_pil = chave_pil in self.pil_cache
             pil_img = self.pil_cache.pop(chave_pil, None)
 
         if tem_pil:
-            return self.textura(chave_tex, lambda: pil_img)
+            tex = self.textura(chave_tex, lambda: pil_img)
+            return (tex, True) if tex else (self.fundo_console_padrao_gpu(), bool(self.fundo_padrao))
 
         self._aguardando_texturas = True
         self._enfileirar_pil((chave_pil, "fundo", caminho, self.L, self.A, self.tema), urgente=True)
-        return None
+        return self.fundo_console_padrao_gpu(), bool(self.fundo_padrao)
 
     def fonte(self, px, negrito=False):
         chave = (max(11, int(self.A * px * self.escala / 100)), negrito)
@@ -2442,6 +3177,13 @@ class LauncherGPU(Launcher):
         t.alpha = alfa
         t.draw(dstrect=r)
 
+    def contorno_caixa(self, rect, cor, espessura, raio, alfa=255):
+        r = self.ajustar(rect)
+        t = self.textura(("contorno_caixa", r.size, tuple(cor), espessura, raio),
+                         lambda: anel(r.w, r.h, tuple(cor)[:3], espessura, raio))
+        t.alpha = alfa
+        t.draw(dstrect=r)
+
     def estrela(self, rect):
         r = self.ajustar(rect)
 
@@ -2458,16 +3200,90 @@ class LauncherGPU(Launcher):
 
         self.textura(("estrela", r.size), criar).draw(dstrect=r)
 
+    def icone_controle_gpu(self, rect, cor_borda_esq, cor_borda_dir, cor_texto, rotulo="P1", ativo=True):
+        """Desenha um ícone moderno de gamepad em contorno suave com P1, P2, ... dentro."""
+        r = self.ajustar(rect)
+        escuro = self.tema == "escuro"
+
+        def criar():
+            aa = 8
+            W, H = r.w * aa, r.h * aa
+            pt = lambda nx, ny: (nx * W, ny * H)
+
+            # Silhueta ergonômica com recorte superior do touchpad e empunhaduras arredondadas
+            contorno = [pt(0.38, 0.25), pt(0.62, 0.25), pt(0.65, 0.16)]
+            contorno += _bezier_cubica(pt(0.65, 0.16), pt(0.76, 0.15), pt(0.86, 0.20), pt(0.90, 0.34), 24)
+            contorno += _bezier_cubica(pt(0.90, 0.34), pt(0.96, 0.53), pt(0.96, 0.73), pt(0.88, 0.84), 28)
+            contorno += _bezier_cubica(pt(0.88, 0.84), pt(0.81, 0.92), pt(0.70, 0.90), pt(0.64, 0.78), 24)
+            contorno += _bezier_cubica(pt(0.64, 0.78), pt(0.58, 0.69), pt(0.42, 0.69), pt(0.36, 0.78), 24)
+            contorno += _bezier_cubica(pt(0.36, 0.78), pt(0.30, 0.90), pt(0.19, 0.92), pt(0.12, 0.84), 24)
+            contorno += _bezier_cubica(pt(0.12, 0.84), pt(0.04, 0.73), pt(0.04, 0.53), pt(0.10, 0.34), 28)
+            contorno += _bezier_cubica(pt(0.10, 0.34), pt(0.14, 0.20), pt(0.24, 0.15), pt(0.35, 0.16), 24)
+            contorno += [pt(0.35, 0.16), pt(0.38, 0.25)]
+
+            esp = max(5, int(H * 0.088))
+
+            # Máscara do interior translúcido
+            masc_interior = Image.new("L", (W, H), 0)
+            ImageDraw.Draw(masc_interior).polygon(contorno, fill=255)
+
+            # Máscara do contorno arredondado + linha superior do touchpad
+            masc_borda = Image.new("L", (W, H), 0)
+            db = ImageDraw.Draw(masc_borda)
+            db.line(contorno + [contorno[0]], fill=255, width=esp, joint="curve")
+            db.line([pt(0.37, 0.16), pt(0.63, 0.16)], fill=255, width=max(4, int(esp * 0.85)))
+
+            masc_total = ImageChops.lighter(masc_interior, masc_borda)
+
+            # Gradiente horizontal suave na borda (ex.: azul ciano -> índigo como no exemplo)
+            c1 = tuple(cor_borda_esq)[:3]
+            c2 = tuple(cor_borda_dir)[:3]
+            alfa_borda = 252 if ativo else 135
+            grad_1d = Image.new("RGBA", (W, 1))
+            grad_px = []
+            for x in range(W):
+                t = x / max(1, W - 1)
+                grad_px.append((
+                    int(c1[0] + (c2[0] - c1[0]) * t),
+                    int(c1[1] + (c2[1] - c1[1]) * t),
+                    int(c1[2] + (c2[2] - c1[2]) * t),
+                    alfa_borda,
+                ))
+            grad_1d.putdata(grad_px)
+            camada_borda = grad_1d.resize((W, H), Image.NEAREST)
+            camada_borda.putalpha(masc_borda.point(lambda v: (v * alfa_borda) // 255))
+
+            fundo_rgba = (13, 17, 25, 210 if ativo else 120) if escuro else (255, 255, 255, 225 if ativo else 135)
+            img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            camada_fundo = Image.new("RGBA", (W, H), fundo_rgba)
+            camada_fundo.putalpha(masc_total.point(lambda v: (v * fundo_rgba[3]) // 255))
+            img = Image.alpha_composite(img, camada_fundo)
+            img = Image.alpha_composite(img, camada_borda)
+
+            sup = pygame.image.frombytes(img.tobytes(), img.size, "RGBA")
+            if rotulo:
+                tam_fonte = max(14, int(H * 0.34))
+                f = pygame.font.SysFont("segoeui", tam_fonte, bold=True)
+                c_txt = tuple(cor_texto)[:3] if ativo else (*tuple(cor_texto)[:3], 150)
+                txt = f.render(rotulo, True, c_txt)
+                sup.blit(txt, txt.get_rect(center=(int(W * 0.50), int(H * 0.47))))
+            return pygame.transform.smoothscale(sup, r.size)
+
+        self.textura(
+            ("ctrl_icon_v2", r.size, tuple(cor_borda_esq), tuple(cor_borda_dir), tuple(cor_texto), rotulo, ativo, self.tema),
+            criar,
+        ).draw(dstrect=r)
+
     def sombra_gpu(self):
         w, h = self.tamanho_capa()
         gw, gh = int(w * 1.18), int(h * 1.18)
-        m = int(self.A * .05)
+        m = int(self.A * .055)
 
         def criar():
             alfa = Image.new("L", (gw + 2 * m, gh + 2 * m), 0)
-            ImageDraw.Draw(alfa).rounded_rectangle((m, m, m + gw, m + gh), gw // 16, fill=120)
+            ImageDraw.Draw(alfa).rounded_rectangle((m, m, m + gw, m + gh), gw // 16, fill=145)
             img = Image.new("RGBA", alfa.size, (0, 0, 0, 0))
-            img.putalpha(alfa.filter(ImageFilter.GaussianBlur(m / 2.5)))
+            img.putalpha(alfa.filter(ImageFilter.GaussianBlur(m / 2.2)))
             return img
 
         return self.textura(("sombra",), criar), m
@@ -2500,7 +3316,8 @@ class LauncherGPU(Launcher):
         L, A, tela = self.L, self.A, self.tela_gpu
         tela.draw_color = fundo_cor
         tela.clear()
-        fundo = self.fundo_gpu(self.jogos[self.sel]) if self.jogos else None
+
+        fundo, arte_personalizada = self.fundo_gpu(self.jogos[self.sel] if self.jogos else None)
         if fundo is not self.fundo_atual:
             self.fundo_anterior, self.fundo_atual, self.mistura = self.fundo_atual, fundo, 0.0
         if self.fundo_anterior and self.mistura < 1:
@@ -2509,13 +3326,11 @@ class LauncherGPU(Launcher):
         if fundo:
             fundo.alpha = int(255 * self.mistura)
             fundo.draw(dstrect=(0, 0, L, A))
-            apagado = cor
+            if arte_personalizada:
+                apagado = cor
 
         self.ultimo_minuto_gpu = minuto
-        self.escrever(L * .965, A * .065, self.ultimo_minuto_gpu, .028, apagado,
-                      ancora="midright")
-        if not (self.confirmando or self.painel):
-            self.desenhar_abas(cartao, destaque, apagado)
+        self.desenhar_hud_superior(cartao, destaque, cor, apagado)
 
         if self.confirmando:
             self.escrever(L / 2, A * .42, f"Deseja encerrar {self.nome_alvo}?", .06, negrito=True)
@@ -2528,37 +3343,107 @@ class LauncherGPU(Launcher):
                      "Nada aqui ainda. Em Todos, aperte Start sobre um jogo para trazê-lo.")
             self.escrever(L / 2, A / 2, vazio, .032, apagado)
         else:
-            self.fileira(dt, suave, cartao, destaque, apagado)
+            self.fileira(dt, suave, cartao, destaque, cor, apagado)
+
+        # Notificação flutuante discreta (Toast)
+        if self.toast_texto and agora < self.toast_ate:
+            tw = self.fonte(.018, True).size(self.toast_texto)[0] / (self.escala / 100) + A * .045
+            th = A * .040
+            tx = L / 2 - tw / 2
+            ty = A * .125
+            self.caixa((tx, ty, tw, th), cartao, int(th * self.escala / 100) // 2, 235)
+            self.contorno_caixa((tx, ty, tw, th), destaque, 2, int(th * self.escala / 100) // 2, 170)
+            self.escrever(L / 2, ty + th / 2, self.toast_texto, .018, cor, True)
+        elif self.toast_texto:
+            self.toast_texto = ""
+
         tela.present()
 
-    def desenhar_abas(self, cartao, destaque, apagado):
+    def desenhar_hud_superior(self, cartao, destaque, cor, apagado):
         L, A, e = self.L, self.A, self.escala / 100
+        y_topo = A * .072
+
+        # Relógio ancorado no canto superior direito
+        self.escrever(L * .955, y_topo, self.ultimo_minuto_gpu, .027, cor, True, ancora="midright")
+
+        # Ícones suaves de controle com P1, P2, ... ao lado do relógio
+        rel_w = self.fonte(.027, True).size(self.ultimo_minuto_gpu)[0] / e
+        ctrl_w = A * .068
+        ctrl_h = A * .047
+        espaco_ctrl = A * .010
+        qtd = len(self.ordem_conexao)
+
+        if qtd == 0:
+            ctrl_x = L * .955 - rel_w - A * .020 - ctrl_w
+            self.icone_controle_gpu(
+                (ctrl_x, y_topo - ctrl_h / 2, ctrl_w, ctrl_h),
+                apagado,
+                apagado,
+                apagado,
+                rotulo="",
+                ativo=False,
+            )
+            limite_esq_hud = ctrl_x
+        else:
+            paleta_jogadores = [
+                (pygame.Color("#00b4ff"), pygame.Color("#4f46e5")),  # P1: Azul ciano -> Índigo
+                (pygame.Color("#34d399"), pygame.Color("#059669")),  # P2: Verde esmeralda
+                (pygame.Color("#fbbf24"), pygame.Color("#ea580c")),  # P3: Âmbar -> Laranja
+                (pygame.Color("#f472b6"), pygame.Color("#9333ea")),  # P4: Rosa -> Roxo
+            ]
+            x_cursor = L * .955 - rel_w - A * .020
+            for idx in range(qtd - 1, -1, -1):
+                x_cursor -= ctrl_w
+                c_esq, c_dir = paleta_jogadores[idx % len(paleta_jogadores)]
+                self.icone_controle_gpu(
+                    (x_cursor, y_topo - ctrl_h / 2, ctrl_w, ctrl_h),
+                    c_esq,
+                    c_dir,
+                    cor,
+                    rotulo=f"P{idx + 1}",
+                    ativo=True,
+                )
+                if idx > 0:
+                    x_cursor -= espaco_ctrl
+            limite_esq_hud = x_cursor
+
+        if not (self.confirmando or self.painel):
+            self.desenhar_abas(cartao, destaque, apagado, limite_direita=limite_esq_hud - A * .022, y_centro=y_topo)
+
+    def desenhar_abas(self, cartao, destaque, apagado, limite_direita=None, y_centro=None):
+        L, A, e = self.L, self.A, self.escala / 100
+        limite_direita = limite_direita or (L * .82)
+        y_centro = y_centro or (A * .072)
         abas = self.abas()
         atual = abas.index(self.aba)
-        alt, folga = A * .048, A * .008
-        largura = lambda n: self.fonte(.022, n == self.aba).size(n)[0] / e + A * .034
+        alt, folga = A * .044, A * .008
+        largura = lambda n: self.fonte(.020, n == self.aba).size(n)[0] / e + A * .032
         primeira = 0
-        while primeira < atual and sum(largura(n) + folga for n in abas[primeira:atual + 1]) > L * .8:
+        while primeira < atual and sum(largura(n) + folga for n in abas[primeira:atual + 1]) > (limite_direita - L * .045):
             primeira += 1
-        x = L * .035
+        x = L * .045
+        alfa_inativa = 130 if self.tema == "escuro" else 215
         for nome in abas[primeira:]:
             w = largura(nome)
-            if x + w > L * .87:
+            if x + w > limite_direita:
                 break
             ativa = nome == self.aba
             if ativa:
-                self.caixa((x, A * .065 - alt / 2, w, alt), destaque, int(alt * e) // 2)
-            self.escrever(x + w / 2, A * .065, nome, .022,
+                self.caixa((x, y_centro - alt / 2, w, alt), destaque, int(alt * e) // 2)
+            else:
+                self.caixa((x, y_centro - alt / 2, w, alt), cartao, int(alt * e) // 2, alfa_inativa)
+            self.escrever(x + w / 2, y_centro, nome, .020,
                           pygame.Color("white") if ativa else apagado, ativa)
             x += w + folga
 
-    def fileira(self, dt, suave, cartao, destaque, apagado):
+    def fileira(self, dt, suave, cartao, destaque, cor, apagado):
         L, A = self.L, self.A
         w, h = self.tamanho_capa()
         passo, extra = w + A * .035, w * .09
-        base = L * .035 + w * .59 + passo * min(1.0, max(0.0, self.camera))
+        base = L * .045 + w * .59 + passo * min(1.0, max(0.0, self.camera))
         sombra, margem = self.sombra_gpu()
         sobra = L * (100 / self.escala - 1) / 2
+
         for i, jogo in enumerate(self.jogos):
             alvo_z = 1.0 if i == self.sel else 0.0
             if i not in self.zoom and alvo_z == 0.0:
@@ -2577,7 +3462,9 @@ class LauncherGPU(Launcher):
             if x < -passo - sobra or x > L + passo + sobra:
                 continue
             cw, ch = w * (1 + .18 * z), h * (1 + .18 * z)
-            r = pygame.Rect(round(x - cw / 2), round(A * .47 - ch / 2), round(cw), round(ch))
+            # Posicionado levemente mais próximo do título do jogo (0.815) do que da barra superior (0.072)
+            elevacao_y = A * .468 - A * .008 * z
+            r = pygame.Rect(round(x - cw / 2), round(elevacao_y - ch / 2), round(cw), round(ch))
             escala = cw / (w * 1.18)
             if z > .01:
                 sombra.alpha = int(255 * z)
@@ -2592,47 +3479,55 @@ class LauncherGPU(Launcher):
                 aro.alpha = int(255 * z)
                 aro.draw(dstrect=self.ajustar(r.inflate(2 * folga * escala, 2 * folga * escala)))
             if jogo.get("favorito"):
-                d = int(A * .038)
+                d = int(A * .036)
                 marca_fav = pygame.Rect(r.left + 8, r.top + 8, d, d)
-                self.caixa(marca_fav, pygame.Color("#14161c"), d // 2, 190)
+                self.caixa(marca_fav, pygame.Color("#14161c"), d // 2, 195)
                 self.estrela(marca_fav)
             if jogo["caminho"] in self.sumidos:
-                d = int(A * .045)
+                d = int(A * .042)
                 selo = pygame.Rect(r.right - d - 8, r.top + 8, d, d)
                 self.caixa(selo, pygame.Color("#e0453a"), d // 2)
-                self.escrever(*selo.center, "!", .03, pygame.Color("white"), True)
+                self.escrever(*selo.center, "!", .028, pygame.Color("white"), True)
 
+        # Rodapé limpo: apenas nome do jogo e última vez jogado
         jogo = self.jogos[self.sel]
-        self.escrever(L / 2, A * .822, jogo["nome"], .046, negrito=True)
+        self.escrever(L / 2, A * .815, jogo["nome"], .044, cor, negrito=True)
         if jogo["caminho"] in self.sumidos:
-            self.escrever(L / 2, A * .873, "Arquivo não encontrado  ·  A para localizar", .021,
+            self.escrever(L / 2, A * .862, "Arquivo não encontrado  ·  A para localizar", .020,
                           pygame.Color("#e0453a"))
         elif jogo.get("ultimo"):
-            self.escrever(L / 2, A * .873, f"Jogado {ha_quanto_tempo(jogo['ultimo'])}",
-                          .021, apagado)
+            self.escrever(L / 2, A * .862, f"Jogado {ha_quanto_tempo(jogo['ultimo'])}",
+                          .020, apagado)
+
+        # Barra discreta de posição
         total, largura = len(self.jogos), L * .12
         esp = max(3, int(A * .005))
         parte = max(largura / total, esp * 3)
-        x0, y = L / 2 - largura / 2, int(A * .912)
-        self.caixa((x0, y, largura, esp), cartao, esp // 2)
+        x0, y = L / 2 - largura / 2, int(A * .904)
+        self.caixa((x0, y, largura, esp), cartao, esp // 2, 180)
         marca = (largura - parte) * min(1.0, max(0.0, self.camera / max(1, total - 1)))
         self.caixa((x0 + marca, y, parte, esp), destaque, esp // 2)
+
         if self.legendas:
-            self.escrever(L / 2, A * .957 + A * .08 * self.subida,
-                          "A jogar   B voltar   L1 R1 categorias   Start opções   "
-                          "X ocultar   Y tema", .018, apagado)
+            self.escrever(L / 2, A * .952 + A * .08 * self.subida,
+                          "A Jogar   B Voltar   L1/R1 Abas   Start Opções   "
+                          "Select Sair   X Legendas   Y Tema   S Som", .017, apagado)
 
     def painel_gpu(self, cartao, destaque, cor, apagado):
         L, A, p = self.L, self.A, self.painel
         branco = pygame.Color("white")
+        alfa_btn = 235 if self.tema == "escuro" else 248
 
         def botao(x, y, w, h, rotulo, ativo, px):
-            self.caixa((x - w // 2, y - h // 2, w, h), destaque if ativo else cartao, h // 4)
+            self.caixa((x - w // 2, y - h // 2, w, h), destaque if ativo else cartao, h // 4, alfa_btn)
+            if ativo:
+                self.contorno_caixa((x - w // 2 - 2, y - h // 2 - 2, w + 4, h + 4),
+                                    destaque, 2, h // 4 + 2, 160)
             self.escrever(x, y, rotulo, px, branco if ativo else cor, ativo,
                           largura=(w - 12) / L)
 
         if p["tipo"] == "teclado":
-            self.escrever(L / 2, A * .22, p["titulo"], .052, negrito=True)
+            self.escrever(L / 2, A * .22, p["titulo"], .052, cor, negrito=True)
             self.escrever(L / 2, A * .33, p["texto"] + "|", .042, destaque)
             lado = int(A * .075)
             for n, linha in enumerate(TECLAS):
@@ -2644,7 +3539,7 @@ class LauncherGPU(Launcher):
                           rotulo, (n, c) == (p["linha"], p["coluna"]), .03)
             self.escrever(L / 2, A * .94, "A digitar  ·  X apagar  ·  B cancelar", .022, apagado)
             return
-        self.escrever(L / 2, A * .17, p["titulo"][:60], .048, negrito=True)
+        self.escrever(L / 2, A * .17, p["titulo"][:60], .048, cor, negrito=True)
         if p["aviso"]:
             self.escrever(L / 2, A * .235, p["aviso"][-90:], .021, apagado)
         primeiro = max(0, min(p["sel"] - 4, len(p["itens"]) - 9))
