@@ -4,4 +4,5 @@ Esse Launcher organiza executáveis de jogos de PC em um só lugar. Os jogos pod
 Trata-se de um desenvolvimento para fins de teste. Para começar a utilizar o programa, você precisa ter o Python instalado no seu PC, pois ainda não desenvolvi um executável. Após instalar o Python, baixe os arquivos e inicie o arquivo launcher_controle.pyw.
 
 Qualquer sugestão para aprimoramento é muito bem-vinda!!
+
 ![Tela principal do launcher](images/tela_inicial.png)
