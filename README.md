@@ -6,3 +6,7 @@ Trata-se de um desenvolvimento para fins de teste. Para começar a utilizar o pr
 Qualquer sugestão para aprimoramento é muito bem-vinda!!
 
 ![Tela principal do launcher](images/tela_inicial.png)
+
+![Tela principal do launcher](images/opções.png)
+
+![Tela principal do launcher](images/encerrar.png)
