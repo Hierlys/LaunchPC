@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="LaunchPC" width="100%">
+  <img src="assets/banner.jpeg" alt="LaunchPC" width="100%">
 </p>
 
 # LaunchPC
