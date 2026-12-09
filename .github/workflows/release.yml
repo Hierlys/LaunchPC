@@ -63,3 +63,4 @@ jobs:
             Output/Instalar_LaunchPC.exe
             Output/LaunchPC_portatil.zip
           generate_release_notes: true
+          
