@@ -1,0 +1,21 @@
+# Dados pessoais do usuário (gerados pelo launcher)
+jogos.json
+config.json
+launcher.log
+capas/
+backups/
+
+# Build
+build/
+dist/
+Output/
+*.spec
+__pycache__/
+*.pyc
+
+# Ambiente
+.venv/
+venv/
+.idea/
+.vscode/
+Thumbs.db
